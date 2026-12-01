@@ -27,7 +27,9 @@ instead of editing the wrong stream.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import re
 import struct
 
@@ -55,6 +57,37 @@ def _int_meta(meta: dict, key: str, default: int) -> int:
     if v is None or v == "":
         return default
     return int(float(str(v)))
+
+
+def file_sha256(path: str) -> str:
+    """sha256 of the container bytes — the same digest `weightless.py audit
+    --expect-sha256` and the release manifest pin. One identity for the
+    artifact, checked at audit time and again at boot."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def content_sha256(tensors: dict) -> str:
+    """Canonical glp.content_sha256: sha256 over the direction tensors'
+    fp32 bytes in (layer, direction-index) order.
+
+    Same construction captain-vector hashes at write time and recomputes at
+    validate/audit time (tools/captain-vector/captain_vector.py), so a
+    mismatch here is the same corruption those tools report."""
+    entries = []
+    for name, arr in tensors.items():
+        m = _DIRECTION_RE.fullmatch(name)
+        if m is None:
+            continue
+        entries.append(((int(m.group(1)), int(m.group(2) or 0)),
+                        np.ascontiguousarray(arr, dtype="<f4")))
+    h = hashlib.sha256()
+    for _, arr in sorted(entries):
+        h.update(arr.tobytes())
+    return h.hexdigest()
 
 
 def read_gguf_cvec(path: str) -> tuple[dict, dict[str, np.ndarray]]:
@@ -149,6 +182,31 @@ def load_control_vector(
     """
     meta, tensors = read_gguf_cvec(path)
 
+    # Runtime identity. A declared glp.content_sha256 that does not recompute
+    # from the tensor bytes is a corrupted or tampered file. A
+    # WEIGHTLESS_STEER_SHA256 pin ties the lane to ONE exact artifact — the
+    # hash in the release manifest / `weightless.py audit --expect-sha256` —
+    # so a swapped file (bad download, wrong WEIGHTLESS_STEER_PATH, a
+    # rewritten HF artifact) fails the boot instead of steering with someone
+    # else's direction. Fail closed, like every other gate here.
+    sha = file_sha256(path)
+    declared = str(meta.get("glp.content_sha256") or "")
+    if declared:
+        computed = content_sha256(tensors)
+        if computed != declared.lower():
+            raise ValueError(
+                f"{path}: glp.content_sha256 declares {declared[:16]}… but "
+                f"the tensor bytes hash to {computed[:16]}… (corrupted or "
+                f"tampered file). Refusing."
+            )
+    expected = os.environ.get("WEIGHTLESS_STEER_SHA256", "").strip().lower()
+    if expected and expected != sha:
+        raise ValueError(
+            f"{path}: file sha256 {sha[:16]}… does not match the "
+            f"WEIGHTLESS_STEER_SHA256 pin {expected[:16]}… . Refusing to "
+            f"serve a swapped file."
+        )
+
     mode = meta.get("glp.mode")
     if mode is None:
         raise ValueError(
@@ -212,13 +270,14 @@ def load_control_vector(
 
     logger.info(
         "weightless GLP vector: mode=%s spec_version=%s base_model=%s rev=%s "
-        "alpha_default=%s",
+        "alpha_default=%s sha256=%s",
         mode,
         meta.get("glp.spec_version", "?"),
         meta.get("general.base_model.0.name") or meta.get("glp.base_model"),
         str(meta.get("general.base_model.0.version")
             or meta.get("glp.base_revision") or "?")[:12],
         meta.get("glp.alpha_default", "?"),
+        sha[:16],
     )
 
     grouped = {}
