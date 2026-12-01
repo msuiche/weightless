@@ -1,0 +1,70 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  batteries:
+    name: offline batteries (py ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.13 left out on purpose: python-build-standalone (the toolchain
+        # uv installs) currently reports zero threads on GHA runners.
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy gguf
+          pip install torch --extra-index-url https://download.pytorch.org/whl/cpu
+
+      - name: vLLM plugin batteries (offline — no vllm, no GPU)
+        run: |
+          for f in plugins/vllm/tests/test_*.py; do
+            echo "::group::${f}"
+            PYTHONPATH=plugins/runtime python "${f}"
+            echo "::endgroup::"
+          done
+
+      - name: SGLang plugin batteries (offline — no sglang, no GPU)
+        run: |
+          for f in plugins/sglang/tests/test_*.py; do
+            echo "::group::${f}"
+            PYTHONPATH=plugins/runtime:plugins/vllm:plugins/sglang python "${f}"
+            echo "::endgroup::"
+          done
+
+      - name: captain-vector batteries (GGUF gates, validate, audit, bake)
+        run: python tools/captain-vector/test_captain_vector.py
+
+      - name: Self-contained structure guards
+        # The reference-pinned guards (dsv4, dsv4vl, inkling, qwen, v027) are
+        # excluded: they need a model file extracted from the lane's image and
+        # fail closed without it. They run on the rig, not here.
+        run: |
+          for f in \
+            tests/structure/test-compose-commands.py \
+            tests/structure/test-glm53-exl3-steering-structure.py \
+            tests/structure/test-glm53-steering-structure.py \
+            tests/structure/test-glm53xl-steering-structure.py \
+            tests/structure/test-k3-steering-structure.py \
+            tests/structure/test-museglimmer-structure.py \
+            tests/structure/test-qwen38fn-steering-structure.py \
+            tests/structure/test-weightless-xargs-patcher-structure.py; do
+            echo "::group::${f}"
+            python "${f}"
+            echo "::endgroup::"
+          done
