@@ -28,7 +28,7 @@ import os
 
 import torch
 
-from .container import load_control_vector
+from .container import file_sha256, load_control_vector
 
 logger = logging.getLogger(__name__)
 
@@ -191,8 +191,9 @@ class SteeringCore:
 
         logger.info(
             "weightless GLP steering active: hook=%s alpha=%.3f "
-            "layers=%d..%d (%d) width=%d",
+            "layers=%d..%d (%d) width=%d sha256=%s",
             hook, alpha, min(dirs), max(dirs), len(dirs), hidden_size,
+            file_sha256(path)[:16],
         )
         return cls(dirs, alpha, hook, num_layers, hidden_size, path=path,
                    max_num_tokens=max_num_tokens, max_num_reqs=max_num_reqs)

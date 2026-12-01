@@ -24,9 +24,31 @@ import os
 import sys
 import difflib
 import argparse
+import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
+VERSION_FILE = os.path.join(HERE, "VERSION")
+
+
+def version_string():
+    """Single source of truth: the VERSION file, plus the git sha when the
+    checkout can tell us (release artifacts are tagged, so this is what an
+    operator quotes in a bug report)."""
+    try:
+        with open(VERSION_FILE) as f:
+            version = f.read().strip()
+    except OSError:
+        version = "0+unknown"
+    sha = "unknown"
+    try:
+        r = subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True, timeout=2)
+        if r.returncode == 0 and r.stdout.strip():
+            sha = r.stdout.strip()
+    except Exception:
+        pass
+    return f"weightless {version} ({sha})"
 
 COMMANDS = {
     "setup": ([PY, os.path.join(HERE, "setup.py")],
@@ -66,6 +88,10 @@ def main(argv=None) -> int:
         print(__doc__.strip() + "\n\ncommands:")
         for name, (_, desc) in COMMANDS.items():
             print(f"  {name:6s} {desc}")
+        print("\n  --version  print the release version and exit")
+        return 0
+    if cmd in ("--version", "-V"):
+        print(version_string())
         return 0
     if cmd in COMMANDS:
         if cmd == "validate" and any(arg in ("-h", "--help") for arg in rest):
