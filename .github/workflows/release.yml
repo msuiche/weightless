@@ -21,10 +21,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install test dependencies
+      - name: Install test and build dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy gguf
+          pip install numpy gguf build
           pip install torch --extra-index-url https://download.pytorch.org/whl/cpu
 
       # A release is cut from green batteries — same gates as ci.yml.
@@ -34,25 +34,42 @@ jobs:
           for f in plugins/sglang/tests/test_*.py; do PYTHONPATH=plugins/runtime:plugins/vllm:plugins/sglang python "${f}"; done
           python tools/captain-vector/test_captain_vector.py
 
+      - name: Build wheels (weightless-steer, weightless-sglang)
+        run: |
+          mkdir -p dist/wheels
+          python -m build --wheel plugins/vllm --outdir dist/wheels
+          python -m build --wheel plugins/sglang --outdir dist/wheels
+
       - name: Build manifest and release notes
         run: |
-          mkdir -p dist
           python scripts/gen_manifest.py --out dist/manifest.json --notes-out dist/notes.md
-          git archive --format=tar.gz -o dist/weightless-${GITHUB_REF_NAME}.tar.gz HEAD
+          git archive --format=tar.gz -o "dist/weightless-${GITHUB_REF_NAME}.tar.gz" HEAD
 
-      - name: Attest the manifest and source archive
+      - name: Attest the wheels, manifest and source archive
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
+            dist/wheels/*.whl
             dist/manifest.json
             dist/weightless-${{ github.ref_name }}.tar.gz
 
-      - name: Publish GitHub release
+      - name: Publish GitHub release (idempotent — re-runnable)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          files=(dist/manifest.json dist/manifest.json.sha256
+                 "dist/weightless-${GITHUB_REF_NAME}.tar.gz" dist/wheels/*.whl)
           gh release create "${GITHUB_REF_NAME}" \
             --title "weightless ${GITHUB_REF_NAME}" \
             --notes-file dist/notes.md \
-            dist/manifest.json dist/manifest.json.sha256 \
-            "dist/weightless-${GITHUB_REF_NAME}.tar.gz"
+            "${files[@]}" \
+          || gh release upload "${GITHUB_REF_NAME}" --clobber "${files[@]}"
+
+      # Opt-in: set the repo variable ENABLE_PYPI=true once a trusted
+      # publisher for these dists is registered on pypi.org (project
+      # weightless-steer / weightless-sglang, publisher: this workflow).
+      - name: Publish wheels to PyPI (trusted publishing)
+        if: vars.ENABLE_PYPI == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/wheels/
