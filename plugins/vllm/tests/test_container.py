@@ -17,6 +17,23 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from weightless_steer import container  # noqa: E402
 from glpfiles import good_meta, good_tensors, write_gguf  # noqa: E402
 
+# Hermetic env: an ambient WEIGHTLESS_STEER_* pin must not make unrelated
+# gate tests fail closed (nor let a test's pin leak into the next).
+_SAVED_ENV = {}
+
+
+def setUpModule():
+    for key in ("WEIGHTLESS_STEER_PATH", "WEIGHTLESS_STEER_SHA256"):
+        _SAVED_ENV[key] = os.environ.pop(key, None)
+
+
+def tearDownModule():
+    for key, val in _SAVED_ENV.items():
+        if val is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = val
+
 
 class GgufGateTests(unittest.TestCase):
     def setUp(self):
@@ -207,6 +224,75 @@ class Rank2GateTests(unittest.TestCase):
     def test_non_orthonormal_basis_is_fatal(self):
         with self.assertRaisesRegex(ValueError, "not orthonormal"):
             self.load(rank2_meta(), rank2_tensors(j1=_e(0)))
+
+
+class IdentityPinTests(unittest.TestCase):
+    """Boot-time vector identity: the file hash is checked against the lane's
+    pin (WEIGHTLESS_STEER_SHA256) and a declared glp.content_sha256 must
+    recompute from the tensor bytes. A swapped or corrupted vector must fail
+    the load, not steer silently."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "vec.gguf")
+        # Every test that sets a pin must lose it again — even when the key
+        # was absent on entry (an unconditional restore, not a conditional).
+        for key in ("WEIGHTLESS_STEER_PATH", "WEIGHTLESS_STEER_SHA256"):
+            self.addCleanup(os.environ.pop, key, None)
+
+    def test_content_sha256_is_canonical(self):
+        # Must match captain-vector's write/validate construction: fp32
+        # bytes in (layer, direction-index) order. Fixtures carry
+        # (array, ggml_type) pairs; the reader's dict is name -> array.
+        import hashlib
+
+        tensors = {k: v[0] for k, v in good_tensors().items()}
+        h = hashlib.sha256()
+        for key in sorted((int(n.split(".")[1]) for n in tensors)):
+            h.update(tensors[f"direction.{key}"].tobytes())
+        self.assertEqual(container.content_sha256(tensors), h.hexdigest())
+
+    def test_declared_content_sha256_match_loads(self):
+        arrays = {k: v[0] for k, v in good_tensors().items()}
+        meta = {**good_meta(), "glp.content_sha256":
+                container.content_sha256(arrays)}
+        write_gguf(self.path, meta, good_tensors())
+        self.assertEqual(
+            sorted(container.load_control_vector(self.path)[1]), [1, 2, 3])
+
+    def test_declared_content_sha256_mismatch_is_fatal(self):
+        meta = {**good_meta(), "glp.content_sha256": "0" * 64}
+        write_gguf(self.path, meta, good_tensors())
+        with self.assertRaisesRegex(ValueError, "glp.content_sha256"):
+            container.load_control_vector(self.path)
+
+    def test_sha_pin_mismatch_is_fatal(self):
+        write_gguf(self.path, good_meta(), good_tensors())
+        os.environ["WEIGHTLESS_STEER_SHA256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "WEIGHTLESS_STEER_SHA256"):
+            container.load_control_vector(self.path)
+
+    def test_sha_pin_match_loads(self):
+        write_gguf(self.path, good_meta(), good_tensors())
+        os.environ["WEIGHTLESS_STEER_SHA256"] = container.file_sha256(self.path)
+        self.assertEqual(
+            sorted(container.load_control_vector(self.path)[1]), [1, 2, 3])
+
+    def test_boot_line_carries_sha256(self):
+        from weightless_steer.core import SteeringCore
+
+        write_gguf(self.path, good_meta(), good_tensors())
+        os.environ["WEIGHTLESS_STEER_PATH"] = self.path
+        os.environ["WEIGHTLESS_STEER_SHA256"] = container.file_sha256(self.path)
+        with self.assertLogs("weightless_steer.core", level="INFO") as logs:
+            core = SteeringCore.from_env(hook="residual_stream_post_layer",
+                                         num_layers=8, hidden_size=8)
+        self.assertIsNotNone(core)
+        active = [m for m in logs.output if "steering active" in m]
+        self.assertTrue(active)
+        self.assertIn("sha256=", active[0])
+        self.assertIn(container.file_sha256(self.path)[:16], active[0])
 
 
 if __name__ == "__main__":
