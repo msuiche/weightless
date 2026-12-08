@@ -268,6 +268,19 @@ def steer_hooks(ad, dirs, alpha, hook):
             sh = t.shape
             if t.dim() == 4:            # hyper-connection streams [B,S,hc,H]
                 t = t.flatten(2)
+            if t.shape[-1] != d.shape[-1]:
+                # post_layer directions live in the widened concat space
+                # (hc_count * hidden, e.g. 8192 on Qwen4-35B-A3B) while
+                # attn_out/ffn_out directions live in the folded hidden
+                # (2048). They are different inner-product spaces on
+                # hyper-connection archs; fail closed instead of crashing
+                # mid-generation with an opaque matmul error.
+                raise ValueError(
+                    f"direction width {d.shape[-1]} != stream width "
+                    f"{t.shape[-1]} at hook '{hook}': a direction captured "
+                    f"at one hook point is not applicable at another on "
+                    f"hyper-connection architectures -- recapture at the "
+                    f"same hook")
             dv = d.to(device=t.device, dtype=t.dtype)
             proj = (t @ dv).unsqueeze(-1) * dv
             return Adapter.rewrap((t - alpha * proj).view(sh), out, was_tuple)
@@ -312,7 +325,9 @@ def generate(tok, model, prompts, max_new_tokens=192, batch_size=4, top_k=0):
                                   do_sample=False, pad_token_id=tok.pad_token_id)
             scores = None
         cut = enc["input_ids"].shape[1]
-        outs.extend(tok.decode(row[cut:], skip_special_tokens=True) for row in seqs)
+        # .tolist(): custom tiktoken-based tokenizers (Qwen4) reject tensor
+        # inputs with "'Tensor' object is not an instance of 'Sequence'"
+        outs.extend(tok.decode(row[cut:].tolist(), skip_special_tokens=True) for row in seqs)
         if top_k:
             recs.extend(_topk_records(seqs, scores, cut, top_k))
     return (outs, recs) if top_k else outs
@@ -697,7 +712,7 @@ def _gram_schmidt(rows):
     return torch.stack(q).float()
 
 
-def write_gguf(path, dirs, meta):
+def write_gguf(path, dirs, meta, allow_layer0=False):
     """GGUF control vector, llama.cpp tensor convention plus a mode contract.
 
     TENSOR NAME N IS THE LAYER INDEX. Not the index plus one. Stated flatly
@@ -726,8 +741,17 @@ def write_gguf(path, dirs, meta):
     """
     import gguf
     layers = sorted(dirs)
-    if layers and layers[0] < 1:
-        raise ValueError("direction.0 is rejected by llama.cpp; exclude layer 0")
+    # GLP.md producer gate: direction.0 is expressible ONLY for
+    # residual_stream_post_layer, and only when the producer carries a
+    # validated layer-0 direction (shuffled-label null pass). Opt in
+    # explicitly; the default stays refuse.
+    if layers and layers[0] < 1 and not (
+            allow_layer0
+            and GLP_HOOKS.get(meta.get("hook", ""), meta.get("hook", ""))
+            == "residual_stream_post_layer"):
+        raise ValueError("direction.0 is rejected by llama.cpp; exclude layer 0 "
+                         "(or pass allow_layer0=True with a null-validated "
+                         "layer-0 direction and hook=post_layer)")
 
     stacks = {}
     for L, v in dirs.items():
@@ -1876,8 +1900,41 @@ def _bake_resolve_base(base, pin, revision=None, out=print):
             f"{base}: pinned snapshot {pin[:12]}… not found in the local HF "
             f"cache ({repo_dir}). Fetch exactly that revision first, e.g. "
             f"hf download {base} --revision {pin}")
+    # FP8 refusal: an fp8 base makes the bake silently wrong -- the edit
+    # re-encodes into fp8 storage while the checkpoint's scales keep
+    # dequantizing on read (double-scaling), and nothing flags it until the
+    # generations collapse. Burned four bake iterations on Qwen4-35B-A3B-FP8
+    # before tracing it; refuse instead.
+    fp8 = _scan_fp8_shards(snap)
+    if fp8:
+        raise ValueError(
+            f"{snap}: base contains {len(fp8)} float8 tensors (e.g. "
+            f"{fp8[0]}); baking against fp8 storage double-scales the edit. "
+            f"Bake from the bf16 checkpoint of the same model.")
     out(f"  base revision verified against pin: {pin[:12]}… (local HF cache)")
     return snap, pin
+
+
+def _scan_fp8_shards(snap, limit=3):
+    """Names (up to `limit`) of float8-dtype tensors across the snapshot's
+    safetensors headers. Stdlib only: 8-byte length prefix + JSON header."""
+    import struct as _st
+    hits = []
+    for fn in (f for f in os.listdir(snap) if f.endswith(".safetensors")):
+        with open(os.path.join(snap, fn), "rb") as f:
+            head = f.read(8)
+            if len(head) < 8:
+                continue
+            n = _st.unpack("<Q", head)[0]
+            hdr = json.loads(f.read(n))
+        for k, v in hdr.items():
+            if k == "__metadata__":
+                continue
+            if str(v.get("dtype", "")).upper().startswith("F8"):
+                hits.append(f"{fn}:{k}")
+                if len(hits) >= limit:
+                    return hits
+    return hits
 
 
 def _bake_weight_index(snap):
