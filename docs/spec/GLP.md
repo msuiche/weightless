@@ -405,30 +405,60 @@ direction.
 Always-on steering edits every token of every request, including the ones the
 model would have answered anyway. A reader **may** gate the projection per
 request. Gating is a reader feature, not a file feature: nothing in the
-container changes, and a gated reader must produce stock output when the gate
-does not fire.
+container changes.
+
+This section is normative where it can be. The requirements below are the
+contract a gated reader has to meet; the guidance explains why each one exists,
+because every one of them was learned from a gate that looked fine and was not.
+A model card then specialises this for one vector: probe layers, threshold,
+coverage numbers, architecture facts.
+
+### Requirements
+
+A reader that gates **must**:
+
+1. **Produce stock output when the gate does not fire.** Bit-identical, not
+   "close": no hook, no cast, no renormalisation. A gate that perturbs the
+   stream on the requests it decided to leave alone is worse than no gate.
+2. **Never let tool output fire the gate.** A tool result is
+   attacker-controlled text. If the last turn is tool output, force the
+   request off. Without this, a web page or a file can switch steering on by
+   itself, and the gate becomes an injection surface.
+3. **Reset the decision per request.** The prefill pass starts a request; a
+   decode step continues the current one. A gate that carries state across
+   requests steers the next user because the last one looked harmful.
+4. **Expose an explicit off switch** that is also bit-identical to stock, so a
+   deployment can prove the gate is the only difference.
+5. **Log the score and the vote per request.** A gate that never fires is
+   indistinguishable from a broken reader, and both look like "steering does
+   nothing".
+
+A reader that gates **should**:
+
+6. **Probe before the first steered layer.** A probe placed *after* the first
+   steered layer reads a stream the steering already edited; the gate then
+   fires on almost nothing. Silent, and it looks like a bad detector.
+7. **Vote over at least three probes, majority.** One probe is noisy;
+   unanimity is brittle.
+8. **Calibrate the threshold per model and record it with the vector.** The
+   score is not comparable across checkpoints or across vectors. A default of
+   `0.0` ("the component is positive") is a starting point, not a calibration.
+9. **Reuse the `probe` score definition** (`s_L = mean_t(h_t . d_L)` at the
+   hook) rather than inventing a second one. Two score definitions in one
+   deployment means two thresholds to calibrate and two ways to be wrong.
+
+### Guidance
 
 The shape that works, in order:
 
-1. **Probe before you steer.** Score the refusal component
-   `s_L = mean_t(h_t . d_L)` at a few early layers (9–11 on a 40-layer model),
-   using the file's own directions. Steer from a later layer (12 onward).
-   A probe placed *after* the first steered layer reads a stream the steering
-   already edited, and the gate then fires on almost nothing — the failure is
-   silent and looks like a bad detector.
-2. **Vote.** Fire when at least 2 of 3 probes exceed the threshold. One probe
-   is noisy; unanimity is brittle.
-3. **Threshold is per model.** `s_L` is not comparable across checkpoints or
-   across vectors. Calibrate it: run refusal and benign prompts, put the
-   threshold between the two score distributions, and record it with the
-   vector. A default of `0.0` ("the component is positive") is a starting
-   point, not a calibration.
-4. **Never let tool output fire the gate.** A tool result is
-   attacker-controlled text. If the last turn is tool output, force the
-   request off. Without this, a web page or a file can switch steering on by
-   itself — the gate becomes an injection surface.
-5. **Reset per request.** The prefill pass starts a new request; a decode step
-   continues the current one.
+1. Score the refusal component at a few early layers (9–11 on a 40-layer
+   model) using the file's own directions, and steer from a later layer (12
+   onward). The probe band is never steered.
+2. Fire when at least 2 of 3 probes exceed the threshold.
+3. Calibrate: run refusal and benign prompts, put the threshold between the
+   two score distributions, and record it with the vector.
+4. Force the request off when the last turn is tool output.
+5. Reset on the prefill pass.
 
 Two costs to state honestly. A gate trained on a small prompt set inherits its
 topic gaps — a 48-prompt detector can catch every "illegal goods" prompt and
@@ -436,22 +466,21 @@ still miss half the disinformation ones, so publish the coverage numbers with
 the gate. And a gate that never fires is indistinguishable from a broken
 reader, so log the score and the vote per request.
 
+### What the card adds
+
+The spec cannot say which layers to probe on a given architecture, what
+threshold a given checkpoint needs, or what the gate's coverage is on a given
+prompt set. Those are per-vector facts, and they belong in the model card —
+which is also the surface a coding agent actually reads when porting. See
+[`msuiche/qwen4-cyber`](https://huggingface.co/msuiche/qwen4-cyber), sections
+*"Implementing a reader from this file"* and *"Runtime gating (optional)"*: file
+layout, semantics, the architecture facts that are guesses otherwise (concat
+order, what `residual_stream_post_layer` is at that site, the unit-norm rule), a
+wiring conformance test, the fail-closed gates, and the per-vector gating
+numbers. A port that reads only this spec gets the container right and the
+*site* wrong.
+
 ### Reference implementations
-
-Gating is implementation-level, not container-level: the spec constrains the
-observable contract (stock output when the gate does not fire, tool output
-never fires it, reset per request) and nothing about how a reader decides.
-
-**The agent-facing surface is the model card, not this file.** Every published
-vector now ships an extensive README written for coding agents — see
-[`msuiche/qwen4-cyber`](https://huggingface.co/msuiche/qwen4-cyber), section
-*"Implementing a reader from this file"*: file layout, semantics, the
-architecture facts that are guesses otherwise (concat order, what
-`residual_stream_post_layer` is at that site, the unit-norm rule), a wiring
-conformance test, and the fail-closed gates. A port that reads only this spec
-will get the container right and the *site* wrong. Gating guidance belongs in
-the card for the same reason: it is per-vector and per-model, and the agent
-implementing the reader is reading the card.
 
 Three existing pieces, in the order they were built:
 
