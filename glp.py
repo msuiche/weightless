@@ -119,6 +119,23 @@ def load_glp(source):
 class GLPGate:
     """Decide per request whether to steer, before the steering starts.
 
+    Gating itself is not new here. Two pieces already existed and were never
+    wired together:
+
+      * `plugins/vllm/weightless_steer/core.py` carries a per-request,
+        per-layer gate (`set_control_rows(alpha_rows, slot_rows,
+        layer_bank)`) for the serving lane -- the caller decides which
+        requests steer, and the default is "steered as configured".
+      * `captain-vector probe` is the direction used as a detector: it scores
+        prompts by their coefficient along the shipped vector (`h.d` at the
+        hook) and calibrates an alarm line from a benign class.
+
+    This class is the missing decision in the transformers lane: it takes the
+    probe's score, applies a vote, and drives the same per-request on/off the
+    serving lane exposes -- automatically, per request, with no caller
+    plumbing. The score definition is deliberately the same one `probe`
+    reports, so a threshold calibrated offline transfers.
+
     Always-on steering perturbs every answer, including the ones the model
     would have answered anyway. A gate removes that cost: probe the refusal
     component at a few early layers, vote, and steer the rest of the request
