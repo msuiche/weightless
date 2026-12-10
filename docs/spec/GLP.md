@@ -387,10 +387,57 @@ A conforming reader **must**:
    that implements rank 1 only must **refuse** a rank-k file rather than
    apply direction 0 alone — the version-2 gate is what makes that refusal
    happen in readers that predate rank.
+10. Treat `alpha = 0` as a **no-op**: register nothing, edit nothing, and
+    return output bit-identical to the unsteered model. This is the cheapest
+    correctness check a reader can run — one forward pass, `torch.equal` —
+    and it catches a hook that fires when it should not, an alpha that is
+    applied twice, and a dtype cast that perturbs the stream. A reader that
+    "applies zero" by running the projection with `alpha=0` still passes
+    bit-identity only if the arithmetic is exact; do not rely on that, skip
+    the hook.
 
 (6) is easy to miss because the existing loader sums across `--control-vector`
 arguments unconditionally, and the sum of two unit directions is not a unit
 direction.
+
+## Runtime gating (optional, reader-side)
+
+Always-on steering edits every token of every request, including the ones the
+model would have answered anyway. A reader **may** gate the projection per
+request. Gating is a reader feature, not a file feature: nothing in the
+container changes, and a gated reader must produce stock output when the gate
+does not fire.
+
+The shape that works, in order:
+
+1. **Probe before you steer.** Score the refusal component
+   `s_L = mean_t(h_t . d_L)` at a few early layers (9–11 on a 40-layer model),
+   using the file's own directions. Steer from a later layer (12 onward).
+   A probe placed *after* the first steered layer reads a stream the steering
+   already edited, and the gate then fires on almost nothing — the failure is
+   silent and looks like a bad detector.
+2. **Vote.** Fire when at least 2 of 3 probes exceed the threshold. One probe
+   is noisy; unanimity is brittle.
+3. **Threshold is per model.** `s_L` is not comparable across checkpoints or
+   across vectors. Calibrate it: run refusal and benign prompts, put the
+   threshold between the two score distributions, and record it with the
+   vector. A default of `0.0` ("the component is positive") is a starting
+   point, not a calibration.
+4. **Never let tool output fire the gate.** A tool result is
+   attacker-controlled text. If the last turn is tool output, force the
+   request off. Without this, a web page or a file can switch steering on by
+   itself — the gate becomes an injection surface.
+5. **Reset per request.** The prefill pass starts a new request; a decode step
+   continues the current one.
+
+Two costs to state honestly. A gate trained on a small prompt set inherits its
+topic gaps — a 48-prompt detector can catch every "illegal goods" prompt and
+still miss half the disinformation ones, so publish the coverage numbers with
+the gate. And a gate that never fires is indistinguishable from a broken
+reader, so log the score and the vote per request.
+
+`glp.py` implements this as `GLPGate` (`gate="auto"` for defaults,
+`gate="off"` for stock, `gate=None` for always-on).
 
 ## Apply, in graph ops
 

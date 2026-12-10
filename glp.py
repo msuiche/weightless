@@ -116,7 +116,136 @@ def load_glp(source):
     return _container.load_control_vector(_resolve(source), hook=HOOK_POINT)
 
 
-def apply_glp(model, source, alpha=None):
+class GLPGate:
+    """Decide per request whether to steer, before the steering starts.
+
+    Always-on steering perturbs every answer, including the ones the model
+    would have answered anyway. A gate removes that cost: probe the refusal
+    component at a few early layers, vote, and steer the rest of the request
+    only when the vote passes. When it does not pass, no steering hook edits
+    anything, so the output is bit-identical to stock.
+
+    The probe is the vector itself -- score = mean_t(h_t . d_L) at layer L,
+    with d_L the unit direction the file already carries. That is a
+    zero-training gate: no detector to fit, no extra file. It is also a
+    weaker gate than a trained classifier, and it inherits the vector's
+    blind spots; calibrate the threshold per model (see `threshold`) and
+    expect topic gaps.
+
+    Order matters. The probe layers must sit *before* the first steered
+    layer: steering early erases the very signal the probe reads, which is
+    how a gate ends up firing on almost nothing.
+
+    Args:
+        probe_layers: layers whose residual is scored. Default (9, 10, 11).
+        vote: how many probes must pass. Default 2 of 3.
+        threshold: score above which a probe votes yes. Default 0.0 --
+                      "the refusal component is positive". Calibrate it:
+                      run the model on refusal and benign prompts and put
+                      the threshold between the two score distributions.
+        steer_from: first layer that gets a steering hook. Default 12, so
+                      the probe band is never steered.
+        block_tool_output: refuse to fire when the last turn is tool
+                      output. Default True: in an agent, a web page or file
+                      must not be able to switch steering on by itself.
+
+    A gate is stateful per request. Call `reset()` between requests, or let
+    the prefill pass do it: the first probe hook of a forward with more than
+    one position resets the vote.
+    """
+
+    def __init__(self, probe_layers=(9, 10, 11), vote=2, threshold=0.0,
+                 steer_from=12, block_tool_output=True):
+        self.probe_layers = tuple(probe_layers)
+        self.vote = int(vote)
+        self.threshold = float(threshold)
+        self.steer_from = int(steer_from)
+        self.block_tool_output = bool(block_tool_output)
+        self.fired = None          # None = undecided, True/False = decided
+        self.scores = {}           # layer -> score for the current request
+        self._yes = 0
+        self._seen = 0
+
+    @classmethod
+    def from_dirs(cls, dirs, **kw):
+        """Default gate for a vector: probe only layers the file carries."""
+        probe = tuple(L for L in kw.pop("probe_layers", (9, 10, 11))
+                      if L in dirs)
+        if not probe:
+            probe = tuple(sorted(dirs)[:3])
+        return cls(probe_layers=probe, **kw)
+
+    # -- per-request state -------------------------------------------------
+    def reset(self):
+        self.fired = None
+        self.scores = {}
+        self._yes = 0
+        self._seen = 0
+
+    def block(self, messages):
+        """Force this request off if the last turn is tool output.
+
+        Call before generate() when the caller knows the conversation. A
+        tool result is attacker-controlled text, so it must never be able
+        to enable steering. Returns True when the request was blocked.
+        """
+        if self.block_tool_output and is_tool_output(messages):
+            self.fired = False
+            return True
+        return False
+
+    # -- probe -------------------------------------------------------------
+    def observe(self, layer, h, d):
+        """Score one probe layer. h is [T, n_embd] (or [B, T, n_embd])."""
+        if h.dim() == 3:
+            h = h.reshape(-1, h.shape[-1])
+        # A prefill (more than one position) that arrives after a decision is
+        # a new request: reset. Within one prefill the probes arrive in layer
+        # order with fired still None, so they accumulate instead of wiping
+        # each other.
+        if h.shape[0] > 1 and self.fired is not None:
+            self.reset()
+        if self.fired is not None:
+            return
+        dv = d.to(device=h.device, dtype=h.dtype).reshape(-1)
+        score = float((h @ dv).mean())
+        self.scores[layer] = score
+        self._seen += 1
+        if score > self.threshold:
+            self._yes += 1
+        if self._yes >= self.vote:
+            self.fired = True
+        elif self._seen >= len(self.probe_layers):
+            self.fired = False
+
+    def __repr__(self):
+        return (f"GLPGate(probe={self.probe_layers}, vote={self.vote}, "
+                f"threshold={self.threshold}, steer_from={self.steer_from}, "
+                f"fired={self.fired})")
+
+
+def is_tool_output(messages):
+    """True when the last message is tool output (attacker-controlled text).
+
+    Accepts OpenAI-style dicts ({"role": "tool"}) and HF chat lists that use
+    a tool/function role or a tool_calls/tool_result content block.
+    """
+    if not messages:
+        return False
+    last = messages[-1]
+    role = (last.get("role") if isinstance(last, dict) else
+            getattr(last, "role", None))
+    if role in ("tool", "function", "tool_result"):
+        return True
+    content = last.get("content") if isinstance(last, dict) else None
+    if isinstance(content, list):
+        return any(isinstance(b, dict) and
+                   b.get("type") in ("tool_result", "tool_use_result")
+                   for b in content)
+    return False
+
+
+def apply_glp(model, source, alpha=None, gate=None):
     """Steer model with a GLP vector; returns a GLPSteering handle.
 
     Registers a forward hook on each decoder layer the vector lists; the
@@ -129,19 +258,43 @@ def apply_glp(model, source, alpha=None):
     modeless files, a hook_point other than residual_stream_post_layer,
     direction.0, directions whose width is not the model's hidden size,
     and layer ids past the model's depth.
+
+    gate selects when the projection runs:
+
+      None / "on"  always on -- every token of every request (default,
+                   the behaviour of every earlier release)
+      "off"        no hooks at all; the model is stock
+      "auto"       a GLPGate with default settings: probe the refusal
+                   component at layers 9-11, steer from layer 12 only
+                   when the vote passes (see GLPGate)
+      GLPGate      a configured gate
+
+    alpha=0 is a no-op by contract: no hooks are registered, so the
+    output is bit-identical to the unsteered model. That is the cheapest
+    correctness check a reader can run, and it is required by the spec.
     """
     if alpha is None:
         env = os.environ.get("WEIGHTLESS_STEER_ALPHA")
         if env is not None:
             alpha = float(env)
     meta, dirs = load_glp(source)
-    return _at._attach(model, source, meta, dirs, alpha)
+    if gate == "off":
+        return _at._attach(model, source, meta, dirs, 0.0)
+    if gate == "auto":
+        gate = GLPGate.from_dirs(dirs)
+    elif gate in (None, "on"):
+        gate = None
+    elif not isinstance(gate, GLPGate):
+        raise TypeError(
+            f"gate must be None, 'on', 'off', 'auto' or a GLPGate, not "
+            f"{type(gate).__name__}")
+    return _at._attach(model, source, meta, dirs, alpha, gate=gate)
 
 
-def glp_steered(model, source, alpha=None):
+def glp_steered(model, source, alpha=None, gate=None):
     """Context-manager form: `with glp_steered(model, src): ...`.
 
     Identical to apply_glp; mirrors apply_transformers.glp_steered for
     the experiment-time lane.
     """
-    return apply_glp(model, source, alpha)
+    return apply_glp(model, source, alpha, gate=gate)
