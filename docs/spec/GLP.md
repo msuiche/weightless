@@ -441,6 +441,18 @@ reader, so log the score and the vote per request.
 Gating is implementation-level, not container-level: the spec constrains the
 observable contract (stock output when the gate does not fire, tool output
 never fires it, reset per request) and nothing about how a reader decides.
+
+**The agent-facing surface is the model card, not this file.** Every published
+vector now ships an extensive README written for coding agents — see
+[`msuiche/qwen4-cyber`](https://huggingface.co/msuiche/qwen4-cyber), section
+*"Implementing a reader from this file"*: file layout, semantics, the
+architecture facts that are guesses otherwise (concat order, what
+`residual_stream_post_layer` is at that site, the unit-norm rule), a wiring
+conformance test, and the fail-closed gates. A port that reads only this spec
+will get the container right and the *site* wrong. Gating guidance belongs in
+the card for the same reason: it is per-vector and per-model, and the agent
+implementing the reader is reading the card.
+
 Three existing pieces, in the order they were built:
 
 - **Per-request gate, serving lane** —
