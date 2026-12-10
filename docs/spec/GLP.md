@@ -436,8 +436,36 @@ still miss half the disinformation ones, so publish the coverage numbers with
 the gate. And a gate that never fires is indistinguishable from a broken
 reader, so log the score and the vote per request.
 
-`glp.py` implements this as `GLPGate` (`gate="auto"` for defaults,
-`gate="off"` for stock, `gate=None` for always-on).
+### Reference implementations
+
+Gating is implementation-level, not container-level: the spec constrains the
+observable contract (stock output when the gate does not fire, tool output
+never fires it, reset per request) and nothing about how a reader decides.
+Three existing pieces, in the order they were built:
+
+- **Per-request gate, serving lane** —
+  [`plugins/vllm/weightless_steer/core.py`](../plugins/vllm/weightless_steer/core.py)
+  `set_control_rows(alpha_rows, slot_rows, layer_bank)`. Per-token alpha,
+  per-token request slot, per-request layer mask, all pre-filled to reproduce
+  the scalar lane exactly, so a step that writes nothing steers as configured
+  rather than silently unsteering. Copies in place (`copy_`) because a CUDA
+  graph captures buffer addresses.
+- **The direction as a detector** —
+  [`tools/captain-vector/captain_vector.py`](../tools/captain-vector/captain_vector.py)
+  `probe`. Scores prompts by their coefficient along the shipped vector
+  (`h.d` at the hook) and calibrates an alarm line from a benign class
+  (ghostline's `excess_threshold`). This is the tool that produces the
+  threshold a gate needs; the score definition is the one a gate should reuse
+  so an offline calibration transfers.
+- **The automatic decision, transformers lane** —
+  [`glp.py`](../glp.py) `GLPGate`, `gate="auto"`. Takes `probe`'s score,
+  votes 2-of-3 over early layers, and drives the same per-request on/off the
+  serving lane exposes — without caller plumbing. `gate="off"` is stock,
+  `gate=None` is always-on.
+
+A reader that gates should reuse the `probe` score rather than invent a second
+one: two score definitions in one deployment means two thresholds to calibrate
+and two ways to be wrong.
 
 ## Apply, in graph ops
 
