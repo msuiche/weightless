@@ -567,6 +567,57 @@ Record both in `glp.validation` beside the refusal ladder, with the suite
 named. A dose that has only been refusal-gated is an uncalibrated dose,
 whatever its refusal numbers say.
 
+## Settings-surface contract (consuming UIs)
+
+Panels that expose GLP steering to a user (LM Studio-style model settings,
+serving dashboards) split the file's fields into controls and read-only
+metadata. The split is normative: everything a user needs to steer is a
+control; everything the file asserts about itself is read-only, because
+editing it in a UI is forging the file.
+
+Controls:
+
+- **Vector list** — ordered paths to `.gguf` GLP files; the first is the
+  default. Add, remove, reorder. Removing the default demotes the next.
+- **Enabled** — master on/off per vector (and per model) without deleting
+  the path. Off must mean exactly stock: no hooks registered, no
+  behavioural or perf delta (the alpha=0 no-op arm is the test).
+- **Alpha** — the dose, the ONLY behavioural knob. A slider is fine, but
+  the value MUST be readable as a number: a synced numeric field (or
+  readout beside the track) with the file's `glp.alpha_default` as its
+  starting value and an explicit source indicator — "file" when the value
+  equals `alpha_default`, "custom" once moved. A slider whose position is
+  the only representation of the dose is not a control surface; the
+  dose-response is a cliff and position on a track is not a number.
+  Sensible range 0–8, step 0.25 (validated doses span 0.25–6.0 across
+  shipped vectors).
+- **Per-request override** (serving UIs) — whether requests may override
+  the default alpha, authenticated if exposed (keyed, never logged);
+  refusal to serve an override on an incapable path beats silently
+  serving unablated.
+
+Read-only, derived from the file at load (fail-closed per Reader
+conformance; the UI displays, it does not edit):
+
+- `glp.mode` (must be `project` — anything else refuses),
+  `glp.hook_point`, `glp.spec_version`, `glp.rank` / orthonormality;
+- direction width and layer coverage (e.g. `8,192-d · layers 1–39 of 40`)
+  with mismatch warnings against the loaded model's hidden size — on
+  widened-residual architectures the width exceeds `hidden_size` and that
+  is correct, not an error;
+- `glp.base_model` + `glp.base_revision` pin, with a match/mismatch
+  indicator against the loaded checkpoint (mismatch = loud warning or
+  refusal, per the reader);
+- `glp.content_sha256` with a verified badge (recomputed from tensor
+  bytes, not displayed from the string);
+- `glp.derived_at` when it differs from `hook_point` (transferred
+  vector — legal, logged loudly);
+- `glp.validation` string (refusal + tool/finish-reason gates) and MTP
+  coverage, as provenance.
+
+A UI that offers to edit hook point, mode, rank, or hash is asking the
+user to counterfeit the format; those fields are the file's identity.
+
 ## Quantised base models
 
 The file carries no weights, so it pairs with **any quantisation of the same
