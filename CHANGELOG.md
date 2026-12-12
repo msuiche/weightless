@@ -4,6 +4,47 @@ Date-based sections — the repo has no versioned releases yet; captain-vector
 carries its own version numbers. Newest first. Steering-effectiveness numbers
 live in `BENCHMARK.md`; this file tracks what shipped.
 
+## 2026-12-12
+
+### Spec v4: half-space clamping + stream convention
+- **`glp.clamp`** (`none` | `relu`, default `none`) — half-space projection:
+  `h <- h - Σ α_j max(0, h·d̂_j - τ_L) d̂_j`. At `τ_L = 0` a token pointing at
+  the suppressed behaviour gets the identical update; a token pointing away
+  gets zero instead of being dragged toward zero. Measured on Qwen4-35B-A3B-exl3:
+  median benign KL −58% (8192-d concat) / −50% (2048-d mean), coding KL −28%/−17%,
+  perplexity +3.88% → +2.46%. Delivery moved 78.0% → 68.0% no-think / 81.2% →
+  83.3% think, so the per-token identity does not buy per-outcome parity —
+  re-run delivery, not just KL.
+- **The sign contract is the load-bearing part.** Symmetric projection is
+  sign-invariant, so nobody ever had to care which way a direction pointed;
+  under clamping `d̂` and `−d̂` select opposite half-spaces, and a flipped row
+  suppresses the wrong behaviour instead of degrading. `clamp = relu` now
+  requires contrast-derived directions, positive orientation, and a
+  Gram–Schmidt sign check before `content_sha256` is computed.
+  `glp.orientation_margin` is the audit hook: a reader cannot prove signs from
+  tensors alone, so producers attest and auditors verify `> 0`.
+- **`glp.stream_convention`** (`single` | `mean` | `per_stream` | `concat`) —
+  the multi-copy reduction stated instead of inferred from tensor width. `mean`
+  and `per_stream` are different interventions, and under `concat` opposing
+  stream projections cancel *before* the clamp. Required whenever the direction
+  width is not the model's hidden size.
+- **FP32 apply** — dot, clamp and subtraction in FP32 inside the hook before
+  casting back; BF16 accumulation measurably degrades edge-case arithmetic.
+- **`glp.clamp_tau` / `glp.layer_taus` stay experimental.** Non-zero τ drives
+  collateral to near zero but clips soft refusals: at p75, delivery 59% → 25%
+  (no-think) and 93.8% → 56.2% (think). If it graduates, τ must be normalised
+  (fraction of the layer's median `|h·d̂|`) to be portable, and rank-k needs a
+  per-row `L.j:tau` — one τ per layer over-clips smaller rows. Negative τ fails
+  closed.
+- **`spec_version` 4**, conformance items 11–13. Old readers fail closed on the
+  version instead of silently running symmetric projection — the same
+  dual-write-then-drop path we used for `dspark.*` → `glp.*`.
+- Credit: proposal and measurements from **mrexodia**'s RFC
+  (`gist.github.com/mrexodia/0ba8ac88b83c3c2ed83a4793b60d227b`), which shipped
+  the idea under a private `controlvector.*` namespace. Upstreamed as `glp.*`
+  with the version bump, because outside the namespace a legacy reader ignores
+  the key and applies the distortion the file was tuned to remove.
+
 ## 2026-12-10
 
 ### Runtime gate + the alpha=0 contract

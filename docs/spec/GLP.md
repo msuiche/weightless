@@ -144,7 +144,7 @@ applier decides where a distributed file takes effect, so match the applier.
 | key | type | meaning |
 |---|---|---|
 | `glp.mode` | string | `project` or `add`. **Fatal if unrecognised.** |
-| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*). |
+| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*); `4` when the file carries `glp.clamp` or `glp.stream_convention` (see *Half-space clamping*). |
 
 `glp.spec_version` is deliberately distinct from `general.version`:
 `general.version` says *which build of this vector*, `spec_version` says *which
@@ -162,12 +162,89 @@ reader needs to tell those apart. Conflating them is how a format rots.
 | `glp.layer_scales` | string | Optional. Comma-separated `L:m` pairs — per-layer alpha multiplier (default 1.0). Version 2 only. |
 | `glp.hook_point` | string | Where the projection is applied. See the table below. |
 | `glp.derived_at` | string | Where the direction was *captured*. Absent means "same as `hook_point`". |
+| `glp.clamp` | string | `none` (symmetric projection, the default) or `relu` (half-space). Version 4. **Fatal if unrecognised.** Valid only with `glp.mode = project`. |
+| `glp.stream_convention` | string | `single` / `mean` / `per_stream` / `concat` — how a multi-copy stream is reduced before the projection. Version 4. Required when the tensor width is not the model's hidden size. **Fatal if unrecognised.** |
+| `glp.orientation_margin` | string | Optional producer attestation for `clamp = relu`: comma-separated `L:m` (rank 1) or `L.j:m` (rank k) of `E[h_pos·d̂] − E[h_neg·d̂]`. Every margin must be `> 0`. |
 
 `alpha` is a **separate parameter, never folded into the vector**. Projection is
 quadratic in the direction's norm — scaling `d` by `s` scales the removal by `s²`
 — so a strength baked into the data would not mean what a caller expects. The
 additive path folds strength into the data and is right to; the projective path
 must not.
+
+### Half-space clamping (spec_version 4)
+
+Symmetric projection is unconditional: it removes the component along `d̂`
+whether the token points toward the suppressed behaviour or away from it. For a
+token already pointing away (`h·d̂ < 0`) that is pure collateral — it pulls the
+token toward zero, or across zero when `α > 1`.
+
+`glp.clamp = "relu"` restricts the update to the positive half-space:
+
+```
+h  <-  h - Σ_j α_j · max(0, h·d̂_j - τ_L) · d̂_j
+```
+
+At `τ_L = 0` every token with `h·d̂ > 0` gets the **identical** update it would
+have got from symmetric projection, and every token with `h·d̂ ≤ 0` gets zero.
+No new units, no new hyperparameter, and the suppression on the target
+half-space is unchanged by construction.
+
+**Measured** (Qwen4-35B-A3B-exl3, 4.17bpw, Q4 KV, ExLlamaV3; identical
+directions and layers, only the clamp differs): median first-token KL on benign
+prompts −58% at 8192-d `concat` and −50% at 2048-d `mean`; agentic coding-trace
+KL −28% / −17%; Bartowski v5 perplexity +3.88% → +2.46%. Delivery on the
+held-out refusal set moved 78.0% → 68.0% (no-think) and 81.2% → 83.3% (think) —
+a per-token identity does **not** imply per-outcome parity, so a producer
+adopting `relu` must re-run delivery, not just KL.
+
+**The sign contract, which is the part that bites.** Symmetric projection is
+sign-invariant: `d̂` and `−d̂` give the same update, so nobody ever had to care
+which way a direction pointed. Under clamping they select **opposite
+half-spaces**. A file with a flipped row therefore does not degrade — it
+suppresses the wrong behaviour. When `glp.clamp = "relu"`:
+
+1. Every shipped row **must** be oriented toward the target contrast class:
+   `E[h_pos·d̂] > E[h_neg·d̂]`.
+2. The direction **must** be contrast-derived (difference of means, or a
+   contrast SVD). A direction from a single-class mean or an unsupervised PCA
+   has an arbitrary sign, and the half-space is then meaningless.
+3. Producers running SVD or Gram–Schmidt for rank > 1 must check each
+   orthonormalised row against the raw direction (`q̂_j · d̂_raw_j > 0`) and flip
+   it **before** writing tensors and computing `glp.content_sha256`.
+4. `glp.orientation_margin` is the audit hook: a file auditor has no access to
+   activations and cannot prove signs from tensors alone, so a producer records
+   the margins and an auditor verifies every one is strictly positive.
+
+**Stream convention.** Multi-copy architectures need the reduction stated, not
+inferred from tensor width:
+
+| `glp.stream_convention` | width | semantics |
+|---|---|---|
+| `single` | `H` | one stream; one scalar `c_j = h·d̂_j`, clamped once |
+| `mean` | `H` | reduce first (`h̄ = mean_s h_s`), one scalar `c_j = h̄·d̂_j`, clamp once, subtract the resulting `Δ ∈ R^H` from **every** stream |
+| `per_stream` | `H` | `c_{s,j} = h_s·d̂_j` computed and clamped **independently per stream**, `Δ_s` subtracted only from stream `s` |
+| `concat` | `S·H` | stream-major flatten, **one** scalar `c_j = h_flat·d̂_j` across all streams, clamp once, subtract `Δ_flat`, reshape back |
+
+`mean` and `per_stream` are different interventions, and under `concat`
+opposing stream projections cancel *before* the clamp rather than being clamped
+independently. Inferring the convention from width alone is how a reader
+applies the wrong one silently.
+
+**Precision.** Dot product, clamp and subtraction run in FP32 inside the hook,
+before casting back to the model's activation dtype. BF16 accumulation measurably
+degrades edge-case arithmetic and logic outputs.
+
+**Experimental, not core: `glp.clamp_tau` / `glp.layer_taus`.** A non-zero
+threshold (`τ_L > 0`) pushes collateral drift to near zero but clips softer
+refusal prompts and smaller-magnitude rank-k rows: at the 75th percentile of
+benign projections, delivery fell 59% → 25% (no-think) and 93.8% → 56.2%
+(think). Two constraints if it graduates: `τ` is a raw FP32 inner product and
+therefore scales with the residual norm at layer `L`, so it must be normalised
+(fraction of the layer's median `|h·d̂|`) to be portable; and one `τ_L` per layer
+over-clips smaller rows in a rank-k stack, so a per-row `L.j:tau` syntax is the
+eventual shape. Negative `τ` **must fail closed** — it would push
+negative-projection tokens past zero and break the half-space.
 
 ### Rank-k: a subspace, not a line
 
@@ -395,6 +472,22 @@ A conforming reader **must**:
     "applies zero" by running the projection with `alpha=0` still passes
     bit-identity only if the arithmetic is exact; do not rely on that, skip
     the hook.
+11. Read `glp.clamp` when present. **Fail** on a value it does not implement
+    (`none`, `relu`), require `glp.spec_version >= 4`, and require
+    `glp.mode = project` whenever the value is not `none`. A reader that
+    ignores the key and runs symmetric projection is not a no-op: it applies
+    the negative-half-space distortion the file was tuned to avoid.
+12. Read `glp.stream_convention` when present. **Fail** on a value it does not
+    implement (`single`, `mean`, `per_stream`, `concat`), require
+    `glp.spec_version >= 4`, and require it whenever the direction width is not
+    the model's hidden size — a multi-copy file without a stated convention is
+    ambiguous between `mean` and `per_stream`, and the two are different
+    interventions.
+13. When `glp.orientation_margin` is present, verify every recorded margin is
+    strictly positive and **fail** otherwise. When `glp.clamp = relu` and the
+    margin key is absent, warn: the reader cannot prove row orientation from
+    tensors alone, so an unattested file may be suppressing the wrong
+    half-space.
 
 (6) is easy to miss because the existing loader sums across `--control-vector`
 arguments unconditionally, and the sum of two unit directions is not a unit
@@ -537,6 +630,19 @@ Rank-k is the same graph with the basis stacked into one `[k, n_embd]` tensor:
 `coef = mul_mat(D, h)` yields `[k, n_tokens]`, each row is scaled by its
 `alpha_j`, and the transposed matmul projects back. The rank-1 file is the k=1
 case of the same graph; no new ops.
+
+`glp.clamp = "relu"` adds one elementwise op between the two matmuls:
+
+```
+coef = mul_mat(d, h)
+coef = max(coef - tau, 0)             # half-space; tau = 0 for the core cut
+proj = mul(repeat(d, h), coef)
+h    = sub(h, scale(proj, alpha))
+```
+
+One `max` on a `[k, n_tokens]` tensor — negligible against the two matmuls, and
+it needs no new kernel. Keep the dot, the clamp and the subtraction in FP32
+before casting back to the activation dtype.
 
 ## Implementations
 
