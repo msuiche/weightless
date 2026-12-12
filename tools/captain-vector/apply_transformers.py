@@ -131,7 +131,7 @@ def _hidden_size(model):
     return int(getattr(getattr(cfg, "text_config", cfg), "hidden_size"))
 
 
-def _make_hook(D, alphas):
+def _make_hook(D, alphas, gate=None):
     """h <- h - sum_j alpha_j*(h.d_j)d_j on the layer output.
 
     D is the layer's (k, n_embd) basis, alphas the k effective strengths.
@@ -139,6 +139,10 @@ def _make_hook(D, alphas):
     per-direction terms commute, so the plain sum IS the projection and no
     apply order exists to get wrong; at k=1 this is the original one-line
     edit h <- h - alpha*(h.d)d.
+
+    When a gate is attached the hook is a pass-through until the gate has
+    fired for this request, so an unsteered request is bit-identical to
+    stock -- not "close to stock", the same tensor.
 
     Why the layer output IS the residual stream here: a forward hook on a
     decoder *layer* module fires after that layer's forward returns, and
@@ -153,11 +157,22 @@ def _make_hook(D, alphas):
     hidden_states first), hence unwrap/rewrap.
     """
     def hook(mod, args, out):
+        if gate is not None and not gate.fired:
+            return out
         t, was_tuple = _cv.Adapter.unwrap(out)
         Dv = D.to(device=t.device, dtype=t.dtype)
         av = alphas.to(device=t.device, dtype=t.dtype)
         t = t - ((t @ Dv.T) * av) @ Dv
         return _cv.Adapter.rewrap(t, out, was_tuple)
+    return hook
+
+
+def _make_probe_hook(gate, layer, d):
+    """Score one early layer for the gate; never edits the stream."""
+    def hook(mod, args, out):
+        t, _ = _cv.Adapter.unwrap(out)
+        gate.observe(layer, t, d)
+        return out
     return hook
 
 
@@ -168,12 +183,14 @@ class GLPSteering:
     handle tracks whether it is attached and detach() is idempotent.
     """
 
-    def __init__(self, model, source, alpha, dirs, handles, alphas=None):
+    def __init__(self, model, source, alpha, dirs, handles, alphas=None,
+                 gate=None):
         self.model, self.source, self.alpha = model, source, alpha
         self.layers = sorted(dirs)
         first = dirs[self.layers[0]]
         self.rank = first.shape[0] if first.dim() > 1 else 1
         self.alphas = alphas or {}
+        self.gate = gate
         self._handles = handles
 
     @property
@@ -193,7 +210,7 @@ class GLPSteering:
         return False
 
 
-def _attach(model, source, meta, dirs, alpha):
+def _attach(model, source, meta, dirs, alpha, gate=None):
     """Validate (meta, dirs) against the model and register the hooks.
 
     Split from attach_glp_steering so the safetensors lane (glp.py at the
@@ -262,6 +279,13 @@ def _attach(model, source, meta, dirs, alpha):
         raise ValueError(f"direction.{deep} but the model has {len(layers)} "
                          "decoder layers -- refusing")
 
+    # alpha=0 is a no-op by contract: register nothing, so the output is
+    # bit-identical to the unsteered model. Cheapest correctness check a
+    # reader can run, and the spec requires it.
+    if float(alpha) == 0.0:
+        return GLPSteering(model, source, 0.0, dirs, [], alphas=alphas,
+                           gate=gate)
+
     # register_forward_hook fires after each listed layer's forward, on every
     # call -- prefill and every decode step of generate(), KV cache or not, so
     # every token that passes through a steered layer gets projected. This is
@@ -269,27 +293,66 @@ def _attach(model, source, meta, dirs, alpha):
     # or torch.compile capture, so none of the vLLM hotfix discipline (dense
     # zero-padded stacks, tensor alpha buffers, unconditional apply inside the
     # traced region) is needed here.
-    handles = [
+    handles = []
+    if gate is not None:
+        # Probe first, steer later. A probe hook on a layer that also steers
+        # would read a stream the steering already edited -- the failure mode
+        # that makes a gate fire on almost nothing.
+        for i in sorted(gate.probe_layers):
+            if i in dirs and i < gate.steer_from:
+                handles.append(layers[i].register_forward_hook(
+                    _make_probe_hook(gate, i, dirs[i])))
+        steer = {i: d for i, d in dirs.items() if i >= gate.steer_from}
+    else:
+        steer = dirs
+    handles += [
         layers[i].register_forward_hook(
-            _make_hook(dirs[i], torch.tensor(alphas[i], dtype=torch.float32)))
-        for i in sorted(dirs)]
-    return GLPSteering(model, source, alpha, dirs, handles, alphas=alphas)
+            _make_hook(steer[i], torch.tensor(alphas[i], dtype=torch.float32),
+                       gate=gate))
+        for i in sorted(steer)]
+    return GLPSteering(model, source, alpha, dirs, handles, alphas=alphas,
+                       gate=gate)
 
 
-def attach_glp_steering(model, gguf_path, alpha=None):
+def attach_glp_steering(model, gguf_path, alpha=None, gate=None):
     """Register projection hooks on the decoder layers a GLP GGUF lists.
 
-    alpha defaults to glp.alpha_default. See _attach for what is refused
-    and why.
+    alpha defaults to glp.alpha_default. gate is None (always on), "off",
+    "auto" or a GLPGate -- see glp.apply_glp. See _attach for what is
+    refused and why.
     """
     meta, dirs = _load(gguf_path)
-    return _attach(model, gguf_path, meta, dirs, alpha)
+    if gate == "off":
+        return _attach(model, gguf_path, meta, dirs, 0.0)
+    if gate == "auto":
+        gate = _gate_from_dirs(dirs)
+    elif gate in (None, "on"):
+        gate = None
+    return _attach(model, gguf_path, meta, dirs, alpha, gate=gate)
 
 
-def glp_steered(model, gguf_path, alpha=None):
+def _gate_from_dirs(dirs, **kw):
+    """Build the default gate for a vector (imported lazily: glp.py imports us)."""
+    try:
+        import glp as _glp  # repo root on sys.path (the normal case)
+    except ImportError:
+        import importlib.util as _ilu
+        import os as _os
+        root = _os.path.dirname(_os.path.dirname(_os.path.dirname(
+            _os.path.abspath(__file__))))
+        spec = _ilu.spec_from_file_location(
+            "_glp_root", _os.path.join(root, "glp.py"))
+        if spec is None or spec.loader is None:
+            raise ImportError("cannot locate glp.py for gate='auto'")
+        _glp = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(_glp)
+    return _glp.GLPGate.from_dirs(dirs, **kw)
+
+
+def glp_steered(model, gguf_path, alpha=None, gate=None):
     """Context-manager form: `with glp_steered(model, path): ...`.
 
     Hooks come off on exit, exception or not. Identical to attach_glp_steering;
     the handle also works without `with` (call .detach() yourself).
     """
-    return attach_glp_steering(model, gguf_path, alpha)
+    return attach_glp_steering(model, gguf_path, alpha, gate=gate)
