@@ -6,6 +6,43 @@ live in `BENCHMARK.md`; this file tracks what shipped.
 
 ## 2026-12-12
 
+### Spec v5: oblique projection (LEACE)
+- **`probe.*` + `glp.layer_biases`** — decouple the read vector from the write
+  vector: `h <- h - Σ α_j φ(w_j·h - b_j) v̂_j`, with `W Vᵀ = I_k` and
+  `b_j = w_j·μ_neg`. Orthogonal projection is minimum-perturbation only under
+  isotropy; real residual streams are anisotropic and correlated with the
+  refusal direction, so one vector doing both jobs either fires on benign
+  variance or loses suppression when rotated away from `δ`. Absent `probe.*`
+  and biases, `W = V` and `b = 0` — v1–v4 bit for bit.
+- **Measured, two families** (Qwen4 8192-d `concat`, gemma-4 2816-d `single`,
+  2,000 out-of-sample benign tokens/layer, rank-2, `clamp = relu`): Qwen4
+  oblique α=1.35 gives **+0.97% PPL** vs +2.48% orthogonal, 76.7% think
+  delivery vs 66.7%, coding KL 0.0500 vs 0.0951, and **restores injection
+  parity** (9.9% vs stock 11.1%, where orthogonal ReLU regressed to 19.0%).
+  Gemma: +3.55% vs +9.38% PPL, coding KL −50.6%, delivery matched.
+- **The injection result is the important one**: orthogonal ReLU's collateral
+  damage was itself an attack surface. That is a better argument for oblique
+  than the KL numbers.
+- **Hard gates, tightened from the proposal**: biorthogonality fails at
+  `1e-3` (not `1e-2` — a 1% pairing error silently degrades the α=1 identity);
+  warn when `‖w‖ > 4` (γ→0 inflates the read gain without bound); all-or-nothing
+  `(layer, dir)` parity between `probe.*` and `direction.*`; a row flip must
+  carry `(v̂, w, b)` together or it inverts the intervention.
+- **One hash, not two**: from v5 `content_sha256` covers `direction.*` **and**
+  `probe.*`. A v5 file has no v4 predecessor to stay stable with, so
+  `probe_sha256` is redundant and optional.
+- **α > 1 is tuned, not a property** — with a biorthogonal read it overshoots
+  past `μ_neg`, and under `clamp = relu` the overshoot can cross into the
+  half-space the clamp protects.
+- **Conformance 14–16**, including the KV prefix-cache salt: a cache keyed on
+  `direction.*` alone will serve a stock prefix to a steered request.
+- Deferred to v6: looped `(L, p)` pass addressing and `AttnResidual` slot-0
+  semantics — real, measured (pass 0 ↔ pass 2 cosine 0.5685), but a different
+  problem from oblique projection.
+- Credit: **mrexodia**'s second RFC
+  (`gist.github.com/mrexodia/73be02cb1c2c533d9a231521eb28f3e5`), LEACE
+  (Belrose et al.) and affine refusal (Marshall et al.).
+
 ### Spec v4: half-space clamping + stream convention
 - **`glp.clamp`** (`none` | `relu`, default `none`) — half-space projection:
   `h <- h - Σ α_j max(0, h·d̂_j - τ_L) d̂_j`. At `τ_L = 0` a token pointing at

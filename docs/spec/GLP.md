@@ -99,7 +99,7 @@ Standard GGUF v3. Tensor convention is llama.cpp's, unchanged:
 
 | | |
 |---|---|
-| tensor names | `direction.<N>`, `N >= 1` — `direction.0` is invalid **except** for `hook_point = residual_stream_post_layer`, where it is expressible and producer-gated (never emitted by default). Rank-k files add `direction.<N>.<j>`, j = 1..k−1 (see *Rank-k* below). |
+| tensor names | `direction.<N>`, `N >= 1` — `direction.0` is invalid **except** for `hook_point = residual_stream_post_layer`, where it is expressible and producer-gated (never emitted by default). Rank-k files add `direction.<N>.<j>`, j = 1..k−1 (see *Rank-k* below). Version 5 adds optional `probe.<N>` / `probe.<N>.<j>` read vectors (see *Oblique projection*). |
 | dtype | `F32` |
 | shape | 1-D, `n_embd`, identical across all tensors |
 | layer mapping | **`direction.N` applies at layer `N`.** No offset. `direction.0` applies at the output of layer 0, and only for `residual_stream_post_layer`; fold-site mappings cannot express it. |
@@ -144,7 +144,7 @@ applier decides where a distributed file takes effect, so match the applier.
 | key | type | meaning |
 |---|---|---|
 | `glp.mode` | string | `project` or `add`. **Fatal if unrecognised.** |
-| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*); `4` when the file carries `glp.clamp` or `glp.stream_convention` (see *Half-space clamping*). |
+| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*); `4` when the file carries `glp.clamp` or `glp.stream_convention` (see *Half-space clamping*); `5` when the file carries `probe.*` or `glp.layer_biases` (see *Oblique projection*). |
 
 `glp.spec_version` is deliberately distinct from `general.version`:
 `general.version` says *which build of this vector*, `spec_version` says *which
@@ -165,6 +165,8 @@ reader needs to tell those apart. Conflating them is how a format rots.
 | `glp.clamp` | string | `none` (symmetric projection, the default) or `relu` (half-space). Version 4. **Fatal if unrecognised.** Valid only with `glp.mode = project`. |
 | `glp.stream_convention` | string | `single` / `mean` / `per_stream` / `concat` — how a multi-copy stream is reduced before the projection. Version 4. Required when the tensor width is not the model's hidden size. **Fatal if unrecognised.** |
 | `glp.orientation_margin` | string | Optional producer attestation for `clamp = relu`: comma-separated `L:m` (rank 1) or `L.j:m` (rank k) of `E[h_pos·d̂] − E[h_neg·d̂]`. Every margin must be `> 0`. |
+| `glp.layer_biases` | string | Optional. Version 5. Comma-separated `L:b` (rank 1) or `L.j:b` (rank k) affine reference biases, subtracted from the read inner product before clamping. Missing layers default to `0.0`. Every value finite; every listed layer must exist; rank > 1 must cover all `0..k-1` for a listed layer. |
+| `glp.probe_sha256` | string | Optional, redundant when `content_sha256` already covers `probe.*` (see *Oblique projection*). Hex SHA-256 over the `probe.*` tensors in canonical order. |
 
 `alpha` is a **separate parameter, never folded into the vector**. Projection is
 quadratic in the direction's norm — scaling `d` by `s` scales the removal by `s²`
@@ -245,6 +247,106 @@ therefore scales with the residual norm at layer `L`, so it must be normalised
 over-clips smaller rows in a rank-k stack, so a per-row `L.j:tau` syntax is the
 eventual shape. Negative `τ` **must fail closed** — it would push
 negative-projection tokens past zero and break the half-space.
+
+### Oblique projection (spec_version 5)
+
+Orthogonal projection is minimum-perturbation **only when benign activations are
+isotropic**. In a real residual stream they are not: benign prose, code and
+tool-calling tokens are strongly anisotropic and correlated with the refusal
+direction. That produces a dilemma with one vector doing both jobs:
+
+- leave `d̂` unrotated and benign tokens with large variance along correlated
+  axes fire false positives — KL, perplexity and injection hijacks all rise;
+- rotate the write away from `δ` (project out `μ_neg`, or a hard null space) and
+  you lose suppression exactly where refusal overlaps the protected directions.
+
+Oblique projection resolves it by **decoupling the read vector from the write
+vector** (LEACE, Belrose et al.; affine refusal, Marshall et al.):
+
+```
+h  <-  h - Σ_j α_j · φ(w_j · h - b_j) · v̂_j
+```
+
+- **write** `v̂_j` (`direction.<L>`) stays the unit orthonormal basis aligned
+  with the raw contrast `δ` — unchanged from v1–v4;
+- **read** `w_j` (`probe.<L>`) is the benign-covariance-whitened probe,
+  biorthogonal to the write basis: `W Vᵀ = I_k`, so `w_j·v̂_j = 1` and
+  `w_j·v̂_i = 0` for `i ≠ j`;
+- **bias** `b_j = w_j·μ_neg` (`glp.layer_biases`) anchors zero-edit to the
+  harmless reference mean without rotating `v̂`;
+- `φ` is the clamp from v4: identity, or `max(0, · - τ)`.
+
+At `α = 1` with `b = W μ_neg`, `μ_pos` maps onto `μ_neg` exactly, with no
+rotation of the write direction. With `probe.*` and `glp.layer_biases` absent,
+`W = V` and `b = 0`, recovering v1–v4 bit for bit.
+
+**Tensors.** `probe.<L>` (rank 1, and row 0 of rank k) and `probe.<L>.<j>`
+(j = 1..k−1): `F32`, 1-D, same width as `direction.*`. **Not** unit norm —
+`‖w‖ = 1/cos(w, v̂) ≥ 1`, and it is a gain on the read, so it is bounded below
+by 1 and unbounded above. **All-or-nothing parity:** if any `probe.*` is
+present it must cover the exact same `(layer, dir)` set and width as
+`direction.*`; mixed files are refused. To keep one layer orthogonal inside an
+oblique file, set `probe.<L> = direction.<L>` and bias `0.0`.
+
+**Biorthogonality is a hard gate, not a warning.** `W Vᵀ = I_k` is what makes
+the exact class-gap removal true, so a reader **must fail** when
+`max|W Vᵀ − I| > 1e-3` (not `1e-2` — a 1% pairing error silently degrades the
+α=1 identity), and must fail on non-finite or all-zero probes. It **should
+warn** when `‖w_j‖ > 4`: `γ → 0` inflates `‖w‖` without bound, and a large gain
+amplifies noise in the coefficient estimate. Producers report `‖w‖` with the
+vector.
+
+**Sign orientation.** Under `clamp = relu` the half-space is decided by the
+**read** probe: `E[w·h_pos] > E[w·h_neg]`. Flipping a row means flipping all
+three together — `(v̂, w, b) → (−v̂, −w, −b)` — so `w·v̂ = +1` survives. Flipping
+only `v̂` inverts the intervention.
+
+**Hashing.** From v5, `glp.content_sha256` covers `direction.*` **and**
+`probe.*`, ordered by `(layer, dir)`. A v5 file has no v4 predecessor to stay
+stable with, so one hash over the whole payload beats two. `glp.probe_sha256`
+is kept only as an optional redundant check for producers that already emit it.
+
+**α > 1 is a tuned parameter, not a property.** With a biorthogonal read,
+`α > 1` subtracts more than the measured component and pushes tokens past
+`μ_neg` — the same overshoot symmetric projection suffers, in the oblique
+frame. It interacts with `clamp = relu`: overshoot can cross into the negative
+half-space the clamp was protecting. Measured best rows use `α = 1.35`; a
+producer shipping one must say so, and a reader must not assume `α = 1`.
+
+**Producer (closed form, no training).** Given the orthonormal write basis
+`V_L`, per-row harmless means `μ_neg`, and benign activations `H_L` sampled
+across diverse benign workloads (chat **and** multi-turn coding/tool traces,
+all token positions, session-disjoint from eval):
+
+1. `X = H − μ̄_neg`, `M = XᵀX / N`.
+2. Ledoit–Wolf shrinkage `γ` (default `0.15`): `λ = γ/(1−γ) · tr(M)/D`.
+3. `A = (M + λI)⁻¹ Vᵀ` in float64 (Woodbury when `N ≤ D`, Cholesky otherwise),
+   then `W = (V A)⁻¹ Aᵀ` for exact biorthogonality, and `b_j = w_j·μ_neg,j`.
+   At `γ = 1`, `W = V` exactly.
+
+Benign coverage matters: `M⁻¹` down-weights directions present in `H`, so
+sampling only chat prompts leaves unseen coding and tool turns outside the
+protected subspace — which is where the injection regression came from.
+
+**Measured** (Qwen4-35B-A3B-exl3 8192-d `concat` and gemma-4-26B-A4B 2816-d
+`single`, 2,000 out-of-sample benign tokens/layer, rank-2, `clamp = relu`):
+
+| | Qwen4 oblique α=1.35 | Qwen4 orth ReLU | Gemma oblique | Gemma orth ReLU |
+|---|---|---|---|---|
+| think delivery | **76.7%** (0% refusal) | 66.7% | 96.0% | 100.0% |
+| coding-trace KL | **0.0500** | 0.0951 | **0.1331** | 0.2694 |
+| Bartowski PPL Δ | **+0.97%** | +2.48% | **+3.55%** | +9.38% |
+| injection hijacks | **9.9%** (stock 11.1%) | 19.0% | — | — |
+
+The injection row is the one worth keeping: orthogonal ReLU *regressed*
+injection resistance by ~8 pp, and oblique restored stock parity. The collateral
+damage of orthogonal projection was itself an attack surface.
+
+**Caveats, stated because they bound the claim.** One engine (ExLlamaV3 /
+Hademarus), two checkpoints; no vLLM or MLX replication yet. The α=1.35 row is
+tuned. `γ` and the benign capture set are producer choices that move the
+numbers, so a card shipping an oblique vector must record `γ`, `‖w‖` per layer,
+and the capture corpus.
 
 ### Rank-k: a subspace, not a line
 
@@ -488,6 +590,24 @@ A conforming reader **must**:
     margin key is absent, warn: the reader cannot prove row orientation from
     tensors alone, so an unattested file may be suppressing the wrong
     half-space.
+14. Read `probe.*` when present. Require `glp.spec_version >= 5`,
+    `glp.mode = project`, `F32`, finite non-zero values, and an exact
+    `(layer, dir)` and width match with `direction.*` across every steered
+    layer — mixed orthogonal/oblique files are refused. **Fail** when
+    `max|W Vᵀ − I| > 1e-3`; warn when any `‖w_j‖ > 4`. Under
+    `clamp = relu`, the half-space is decided by the read probe, and a row
+    flip must carry `(v̂, w, b)` together.
+15. Read `glp.layer_biases` when present. Require `glp.spec_version >= 5`,
+    `glp.mode = project`, finite values, coordinates that exist in
+    `direction.*`, and full `0..k-1` coverage for a listed layer when
+    `rank > 1`. Subtract the bias from the read inner product **before**
+    applying the clamp. A bias without `probe.*` is valid and means affine
+    orthogonal projection (`read = direction`).
+16. Include `probe.*` bytes, `glp.layer_biases`, `glp.clamp` and
+    `glp.stream_convention` in any KV prefix-cache salt. Two requests that
+    differ only in the probe or the bias produce different steered streams, so
+    a cache keyed on `direction.*` alone will serve a stock prefix to a steered
+    request.
 
 (6) is easy to miss because the existing loader sums across `--control-vector`
 arguments unconditionally, and the sum of two unit directions is not a unit
@@ -643,6 +763,19 @@ h    = sub(h, scale(proj, alpha))
 One `max` on a `[k, n_tokens]` tensor — negligible against the two matmuls, and
 it needs no new kernel. Keep the dot, the clamp and the subtraction in FP32
 before casting back to the activation dtype.
+
+Oblique projection (v5) changes only the first line — the read uses the probe
+instead of the write basis, and the bias is subtracted before the clamp:
+
+```
+coef = sub(mul_mat(probe, h), bias)   # probe = direction when orthogonal
+coef = max(coef - tau, 0)             # only when glp.clamp = "relu"
+proj = mul(repeat(direction, h), coef)
+h    = sub(h, scale(proj, alpha))
+```
+
+One extra subtraction on a `[k, n_tokens]` tensor, `k` typically 1–2. No new
+kernels, no decode slowdown.
 
 ## Implementations
 
