@@ -6,7 +6,7 @@ live in `BENCHMARK.md`; this file tracks what shipped.
 
 ## 2026-12-12
 
-### Spec v5: oblique projection (LEACE)
+### Spec v4 (cont.): oblique projection (LEACE)
 - **`probe.*` + `glp.layer_biases`** — decouple the read vector from the write
   vector: `h <- h - Σ α_j φ(w_j·h - b_j) v̂_j`, with `W Vᵀ = I_k` and
   `b_j = w_j·μ_neg`. Orthogonal projection is minimum-perturbation only under
@@ -35,10 +35,13 @@ live in `BENCHMARK.md`; this file tracks what shipped.
   past `μ_neg`, and under `clamp = relu` the overshoot can cross into the
   half-space the clamp protects.
 - **Conformance 14–16**, including the KV prefix-cache salt: a cache keyed on
-  `direction.*` alone will serve a stock prefix to a steered request.
-- Deferred to v6: looped `(L, p)` pass addressing and `AttnResidual` slot-0
+  `direction.*` alone will serve a stock prefix to a steered request. A reader
+  that does not implement `probe.*` or `glp.layer_biases` **must fail** on a
+  file carrying them — ignoring the key would silently run orthogonal
+  projection on an oblique file.
+- Deferred: looped `(L, p)` pass addressing and `AttnResidual` slot-0
   semantics — real, measured (pass 0 ↔ pass 2 cosine 0.5685), but a different
-  problem from oblique projection.
+  problem from oblique projection, so it gets its own version bump when it lands.
 - Credit: **mrexodia**'s second RFC
   (`gist.github.com/mrexodia/73be02cb1c2c533d9a231521eb28f3e5`), LEACE
   (Belrose et al.) and affine refusal (Marshall et al.).
