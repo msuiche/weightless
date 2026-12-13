@@ -302,9 +302,12 @@ three together — `(v̂, w, b) → (−v̂, −w, −b)` — so `w·v̂ = +1` s
 only `v̂` inverts the intervention.
 
 **Hashing.** From v5, `glp.content_sha256` covers `direction.*` **and**
-`probe.*`, ordered by `(layer, dir)`. A v5 file has no v4 predecessor to stay
-stable with, so one hash over the whole payload beats two. `glp.probe_sha256`
-is kept only as an optional redundant check for producers that already emit it.
+`probe.*`, ordered by `(layer, dir)`. A file with no `probe.*` concatenates
+exactly the bytes it did before, so **a v4 file's hash is unchanged** — the
+extension is hash-compatible in the only direction that matters. A v5 file has
+no v4 predecessor to stay stable with, so one hash over the whole payload beats
+two; `glp.probe_sha256` is kept only as an optional redundant check for
+producers that already emit it.
 
 **α > 1 is a tuned parameter, not a property.** With a biorthogonal read,
 `α > 1` subtracts more than the measured component and pushes tokens past
