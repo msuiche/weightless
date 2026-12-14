@@ -487,3 +487,18 @@ Parked, not deleted — the v0.27 git patch and its test remain under
 - Settled v027 config: context **1,032,192** (1,048,576 collapses prefill to
   110 tok/s), KV `fp8_ds_mla`, spec decode `dspark` k=5, `max-num-seqs` 6.
   Measurements: `BENCHMARK.md` Runs 001–005.
+
+## License
+
+Apache License 2.0 — see [`LICENSE`](LICENSE).
+
+The vectors published under this project are meant to be used, modified and
+redistributed, including commercially. Apache 2.0 was chosen over MIT for the
+explicit patent grant (§3) and the trademark clause (§6): a GLP file is a
+specification artifact that other projects implement, and neither the
+implementers nor the users should have to guess about patents or about whether
+they may call their reader "weightless".
+
+If you publish a derived vector, keep `glp.content_sha256` intact so the
+direction stays verifiable, and say which base model and revision it was
+derived from.
