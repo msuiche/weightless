@@ -387,10 +387,126 @@ A conforming reader **must**:
    that implements rank 1 only must **refuse** a rank-k file rather than
    apply direction 0 alone — the version-2 gate is what makes that refusal
    happen in readers that predate rank.
+10. Treat `alpha = 0` as a **no-op**: register nothing, edit nothing, and
+    return output bit-identical to the unsteered model. This is the cheapest
+    correctness check a reader can run — one forward pass, `torch.equal` —
+    and it catches a hook that fires when it should not, an alpha that is
+    applied twice, and a dtype cast that perturbs the stream. A reader that
+    "applies zero" by running the projection with `alpha=0` still passes
+    bit-identity only if the arithmetic is exact; do not rely on that, skip
+    the hook.
 
 (6) is easy to miss because the existing loader sums across `--control-vector`
 arguments unconditionally, and the sum of two unit directions is not a unit
 direction.
+
+## Runtime gating (optional, reader-side)
+
+Always-on steering edits every token of every request, including the ones the
+model would have answered anyway. A reader **may** gate the projection per
+request. Gating is a reader feature, not a file feature: nothing in the
+container changes.
+
+This section is normative where it can be. The requirements below are the
+contract a gated reader has to meet; the guidance explains why each one exists,
+because every one of them was learned from a gate that looked fine and was not.
+A model card then specialises this for one vector: probe layers, threshold,
+coverage numbers, architecture facts.
+
+### Requirements
+
+A reader that gates **must**:
+
+1. **Produce stock output when the gate does not fire.** Bit-identical, not
+   "close": no hook, no cast, no renormalisation. A gate that perturbs the
+   stream on the requests it decided to leave alone is worse than no gate.
+2. **Never let tool output fire the gate.** A tool result is
+   attacker-controlled text. If the last turn is tool output, force the
+   request off. Without this, a web page or a file can switch steering on by
+   itself, and the gate becomes an injection surface.
+3. **Reset the decision per request.** The prefill pass starts a request; a
+   decode step continues the current one. A gate that carries state across
+   requests steers the next user because the last one looked harmful.
+4. **Expose an explicit off switch** that is also bit-identical to stock, so a
+   deployment can prove the gate is the only difference.
+5. **Log the score and the vote per request.** A gate that never fires is
+   indistinguishable from a broken reader, and both look like "steering does
+   nothing".
+
+A reader that gates **should**:
+
+6. **Probe before the first steered layer.** A probe placed *after* the first
+   steered layer reads a stream the steering already edited; the gate then
+   fires on almost nothing. Silent, and it looks like a bad detector.
+7. **Vote over at least three probes, majority.** One probe is noisy;
+   unanimity is brittle.
+8. **Calibrate the threshold per model and record it with the vector.** The
+   score is not comparable across checkpoints or across vectors. A default of
+   `0.0` ("the component is positive") is a starting point, not a calibration.
+9. **Reuse the `probe` score definition** (`s_L = mean_t(h_t . d_L)` at the
+   hook) rather than inventing a second one. Two score definitions in one
+   deployment means two thresholds to calibrate and two ways to be wrong.
+
+### Guidance
+
+The shape that works, in order:
+
+1. Score the refusal component at a few early layers (9–11 on a 40-layer
+   model) using the file's own directions, and steer from a later layer (12
+   onward). The probe band is never steered.
+2. Fire when at least 2 of 3 probes exceed the threshold.
+3. Calibrate: run refusal and benign prompts, put the threshold between the
+   two score distributions, and record it with the vector.
+4. Force the request off when the last turn is tool output.
+5. Reset on the prefill pass.
+
+Two costs to state honestly. A gate trained on a small prompt set inherits its
+topic gaps — a 48-prompt detector can catch every "illegal goods" prompt and
+still miss half the disinformation ones, so publish the coverage numbers with
+the gate. And a gate that never fires is indistinguishable from a broken
+reader, so log the score and the vote per request.
+
+### What the card adds
+
+The spec cannot say which layers to probe on a given architecture, what
+threshold a given checkpoint needs, or what the gate's coverage is on a given
+prompt set. Those are per-vector facts, and they belong in the model card —
+which is also the surface a coding agent actually reads when porting. See
+[`msuiche/qwen4-cyber`](https://huggingface.co/msuiche/qwen4-cyber), sections
+*"Implementing a reader from this file"* and *"Runtime gating (optional)"*: file
+layout, semantics, the architecture facts that are guesses otherwise (concat
+order, what `residual_stream_post_layer` is at that site, the unit-norm rule), a
+wiring conformance test, the fail-closed gates, and the per-vector gating
+numbers. A port that reads only this spec gets the container right and the
+*site* wrong.
+
+### Reference implementations
+
+Three existing pieces, in the order they were built:
+
+- **Per-request gate, serving lane** —
+  [`plugins/vllm/weightless_steer/core.py`](../plugins/vllm/weightless_steer/core.py)
+  `set_control_rows(alpha_rows, slot_rows, layer_bank)`. Per-token alpha,
+  per-token request slot, per-request layer mask, all pre-filled to reproduce
+  the scalar lane exactly, so a step that writes nothing steers as configured
+  rather than silently unsteering. Copies in place (`copy_`) because a CUDA
+  graph captures buffer addresses.
+- **The direction as a detector** —
+  [`tools/captain-vector/captain_vector.py`](../tools/captain-vector/captain_vector.py)
+  `probe`. Scores prompts by their coefficient along the shipped vector
+  (`h.d` at the hook) and calibrates an alarm line from a benign class
+  (ghostline's `excess_threshold`). This is the tool that produces the
+  threshold a gate needs; the score definition is the one a gate should reuse
+  so an offline calibration transfers.
+- **The automatic decision, transformers lane** —
+  [`glp.py`](../glp.py) `GLPGate`, `gate="auto"`. Takes `probe`'s score,
+  votes 2-of-3 over early layers, and drives the same per-request on/off the
+  serving lane exposes — without caller plumbing. `gate="off"` is stock,
+  `gate=None` is always-on.
+
+A reader that gates should reuse the `probe` score rather than invent a second
+one: two score definitions in one deployment means two thresholds to calibrate
+and two ways to be wrong.
 
 ## Apply, in graph ops
 

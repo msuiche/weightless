@@ -4,6 +4,34 @@ Date-based sections — the repo has no versioned releases yet; captain-vector
 carries its own version numbers. Newest first. Steering-effectiveness numbers
 live in `BENCHMARK.md`; this file tracks what shipped.
 
+## 2026-12-10
+
+### Runtime gate + the alpha=0 contract
+- **`glp.apply_glp(..., gate=...)`** — new `GLPGate`: probe the refusal
+  component at early layers (default 9–11), vote 2-of-3, and steer from layer
+  12 only when the vote passes. `gate="off"` returns stock, `gate="auto"`
+  builds the default gate from the vector's own directions, `gate=None` keeps
+  the always-on behaviour of every earlier release. When the gate does not
+  fire, the steering hooks are pass-throughs, so the output is bit-identical
+  to stock rather than "close to stock".
+- **Tool output can never fire the gate.** `GLPGate.block(messages)` forces a
+  request off when the last turn is tool output — a tool result is
+  attacker-controlled text, and without this a web page or file could switch
+  steering on by itself.
+- **`alpha=0` is now a no-op by contract**: no hooks are registered, so the
+  output is bit-identical to the unsteered model. Added to the reader
+  conformance list in `docs/spec/GLP.md` as item 10 — it is the cheapest
+  correctness check a reader can run.
+- **Spec: "Runtime gating (optional, reader-side)"** — probe before you steer
+  (a probe behind the first steered layer reads an already-edited stream and
+  fires on almost nothing), vote 2-of-3, calibrate the threshold per model,
+  never let tool output fire, reset per request. Includes the honest costs: a
+  small-prompt detector inherits topic gaps, and a gate that never fires looks
+  exactly like a broken reader.
+- `tests/test_gate.py`: 11 tests — alpha=0 and gate-off bit-identity, gate
+  fired/not-fired, probe layers never steered, per-request reset, tool-output
+  guard, bad gate type.
+
 ## 2026-11-22
 
 ### Action required (serving GLP vectors)
