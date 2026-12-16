@@ -1,10 +1,22 @@
 # GLP — GGUF Layer Projection: format and apply path
 
+**Original author and editor:** Matt Suiche ([@msuiche](https://www.x.com/msuiche))
+
+| Specification | GGUF Layer Projection (GLP) |
+|---|---|
+| Status | Living specification |
+| Current format | **v4** (`glp.spec_version = 4`) · [Version history](#version-history) · [Implementations](#implementations) |
+| First internal draft in Weightless | [2026-08-17](https://github.com/msuiche/weightless/commit/1acea8d853c1e1fa07f2f9d73ae68832b1eb58ef) |
+| Last updated | 2026-12-16 |
+| Contributors | [Thireus](https://github.com/msuiche/weightless/pull/4) (SGLang integration notes), [TysAIs](https://github.com/msuiche/weightless/pull/29) (tool-calling and finish-reason checks), [Duncan Ogilvie (@mrexodia)](https://github.com/msuiche/weightless/pull/38) (v4) |
+| Canonical specification | [weightle.ss/spec](https://weightle.ss/spec/) · [Markdown source](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) |
+| Discussion | [Weightless issues](https://github.com/msuiche/weightless/issues) |
+
 A **GLP vector** (GGUF Layer Projection — put your model on GLP and it comes
 back weightless) is a few hundred KB of per-layer directions that change
-a model's behaviour at inference time without touching its weights. This document
-specifies the container we write, the one metadata key that makes it safe to
-share, and the three reader implementations.
+a model's behaviour at inference time without touching its weights. GLP specifies
+how a GGUF file identifies the operation, the directions and the application
+site, and when a reader must reject the file.
 
 The motivating result: on `deepseek-ai/DeepSeek-V4-Flash-0731` a **478 KB** file
 reproduces what a **157 GB** re-uploaded checkpoint achieves on our cyber suites.
@@ -14,6 +26,25 @@ Naming: **GLP-n** marks a vector by coverage — the number of layers it
 steers (GLP-29 for the DSV4 vector over L10–38, GLP-49 for the Qwen one over
 L10–58). Coverage is the variable that dominates this intervention, so it is
 the name.
+
+## Version history
+
+GLP v1 through v4 use [GGUF v3](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md#file-structure)
+to store metadata and tensors. The GGUF header tells a reader how to read
+the bytes. The `glp.spec_version` metadata tells it how to interpret and
+apply the tensors. For example, a GLP v4 file has `3` in the GGUF version
+field and `4` in `glp.spec_version`.
+
+| Format | Date | Revision author | What changed |
+|---|---|---|---|
+| [v1](https://github.com/msuiche/weightless/commit/687ea137a91ff4828538d97d1e3e9348d9971874) | 2026-08-22 | Matt Suiche | Established the `glp.*` namespace for the original single-direction format. `glp.mode` distinguishes projection from addition; `glp.hook_point` identifies where to apply it. |
+| [v2](https://github.com/msuiche/weightless/commit/89121ae289b7da0c4b77a18ed4c436b73d54ba35) | 2026-09-11 | Matt Suiche | Added orthonormal sets of directions per layer (rank-k) and per-direction and per-layer strength multipliers. |
+| [v3](https://github.com/msuiche/weightless/commit/c435392d53b0c61b08617caab0ebdbddd0399f4e) | 2026-10-29 | Matt Suiche | Defined `hc_fold_pre_engram` for multi-copy streams, including the layer mapping, projection of the mean and paired attention writer. |
+| [v4](https://github.com/msuiche/weightless/pull/38) | 2026-12-15 | Duncan Ogilvie | Added half-space clamping, explicit stream conventions and oblique projection with separate read probes and optional layer biases. Extended hashing and prefix-cache requirements. |
+
+Matt Suiche [named the format GLP](https://github.com/msuiche/weightless/commit/78e98b9caa8e0e212e84c632a65bc286d911200a)
+on August 22, five days after the internal draft. For v4, Suiche [drafted the initial changes](https://github.com/msuiche/weightless/pull/35)
+from Duncan Ogilvie's RFC. Ogilvie wrote the merged revision.
 
 ## Why this needs a spec at all
 
@@ -49,10 +80,8 @@ glp.mode = "project" | "add"
 Absent key means `add`, which is what every control vector written before this
 key existed is. This is the one field a reader may not ignore.
 
-**Renamed, not aliased.** Pre-2026-08-22 internal files used the `dspark.*`
-namespace; the GLP rebrand renamed the keys to `glp.*` with no compatibility
-alias (no external files existed). A file carrying only `dspark.*` keys is a
-pre-GLP internal build: re-export or re-download rather than reading it.
+GLP metadata keys use the `glp.*` namespace. Readers must not treat keys
+from other namespaces as aliases.
 
 ```mermaid
 flowchart LR
@@ -721,21 +750,21 @@ numbers. A port that reads only this spec gets the container right and the
 Three existing pieces, in the order they were built:
 
 - **Per-request gate, serving lane** —
-  [`plugins/vllm/weightless_steer/core.py`](../plugins/vllm/weightless_steer/core.py)
+  [`plugins/vllm/weightless_steer/core.py`](https://github.com/msuiche/weightless/blob/main/plugins/vllm/weightless_steer/core.py)
   `set_control_rows(alpha_rows, slot_rows, layer_bank)`. Per-token alpha,
   per-token request slot, per-request layer mask, all pre-filled to reproduce
   the scalar lane exactly, so a step that writes nothing steers as configured
   rather than silently unsteering. Copies in place (`copy_`) because a CUDA
   graph captures buffer addresses.
 - **The direction as a detector** —
-  [`tools/captain-vector/captain_vector.py`](../tools/captain-vector/captain_vector.py)
+  [`tools/captain-vector/captain_vector.py`](https://github.com/msuiche/weightless/blob/main/tools/captain-vector/captain_vector.py)
   `probe`. Scores prompts by their coefficient along the shipped vector
   (`h.d` at the hook) and calibrates an alarm line from a benign class
   (ghostline's `excess_threshold`). This is the tool that produces the
   threshold a gate needs; the score definition is the one a gate should reuse
   so an offline calibration transfers.
 - **The automatic decision, transformers lane** —
-  [`glp.py`](../glp.py) `GLPGate`, `gate="auto"`. Takes `probe`'s score,
+  [`glp.py`](https://github.com/msuiche/weightless/blob/main/glp.py) `GLPGate`, `gate="auto"`. Takes `probe`'s score,
   votes 2-of-3 over early layers, and drives the same per-request on/off the
   serving lane exposes — without caller plumbing. `gate="off"` is stock,
   `gate=None` is always-on.
@@ -802,6 +831,36 @@ kernels, no decode slowdown.
 
 ## Implementations
 
+### Compatibility matrix
+
+Coverage as of 2026-12-16. Check the operation and hook as well as the
+version: a reader can parse a
+rank-k file even when its serving backend accepts only rank 1.
+
+| Implementation | Maintainer or GLP contact | Format coverage and limits | Upstream status |
+|---|---|---|---|
+| [captain-vector](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/tools/captain-vector/captain_vector.py) | Matt Suiche | v1–v3: writes and validates files, including rank-k and fold sites | Weightless tooling |
+| [Transformers](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/glp.py) | Matt Suiche | v1 and v2: post-layer residuals, including [rank-k and scaling](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/tools/captain-vector/apply_transformers.py). No v3 fold hook. | Weightless adapter |
+| [vLLM](https://github.com/msuiche/weightless/tree/8639160180e6dc3a758c27f8262ddf23822af378/plugins/vllm) | Matt Suiche | v1–v3 reader; rank 1 with one strength. [DeepSeek-V4.1](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/plugins/vllm/weightless_steer/archs/dsv41.py) implements the v3 fold and companion writer. | Weightless plugin |
+| [SGLang](https://github.com/msuiche/weightless/tree/8639160180e6dc3a758c27f8262ddf23822af378/plugins/sglang) | Thireus | Same v1–v3 reader and rank-1 limits. The v3 fold runs on the DeepSeek-V4.1 adapter only. | Weightless plugin ([#14](https://github.com/msuiche/weightless/pull/14)) |
+| [llama.cpp](https://github.com/msuiche/llama-wasm-glp/blob/97e0b4978c8f7572a407fc29ba22456616ff7d36/common/common.cpp#L2028-L2060) | Matt Suiche | v1-style residual projection. The loader checks mode and hook but does not enforce `glp.spec_version`. | [Public fork](https://github.com/msuiche/llama-wasm-glp/tree/master/tools/glp-wasm) |
+| [ds4](https://github.com/antirez/ds4/pull/970) | Matt Suiche (PR author) | v1: rank 1 at the FFN or attention write | Open upstream PR |
+| [spark-ds41f](https://github.com/christopherowen/spark-ds41f/pull/738) | Christopher Owen, Matt Suiche | v1 residual or v3 fold and companion writer; no scale multipliers | Merged in spark-ds41f |
+| [mlx-serve](https://github.com/ddalcu/mlx-serve/blob/35019141c536556fb87dd2fc0f629fba5cd22d01/src/sdk/weights/glp.zig#L67-L79) | ddalcu, Matt Suiche | v1 and v2: rank 1, one strength, post-layer residuals | [Merged upstream](https://github.com/ddalcu/mlx-serve/pull/1700) |
+| [hf2q](https://github.com/robertelee78/hf2q/blob/ad6b040dde14a19ff158eb5994364b08d6696672/src/inference/glp/reader.rs#L440-L468) | Robert E. Lee | v1 only, rank 1; the model binding checks the hook | Native reader in hf2q |
+| [ExLlamaV3, UnbiasedStrata, nanoattention](https://github.com/msuiche/weightless/pull/35#issuecomment-7682150156) | Duncan Ogilvie (validation) | v4: oblique projection and ReLU clamping | Reported experiments; upstream release status unverified |
+
+The [shared vLLM and SGLang reader](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/plugins/vllm/weightless_steer/container.py#L172-L198)
+in this revision rejects v4 files. The [serving core](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/plugins/vllm/weightless_steer/core.py#L108-L128)
+also rejects rank-k and scale multipliers. The [reader conformance rules](#reader-conformance)
+apply to all implementations.
+
+The standalone [read_glp.py](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/read_glp.py)
+extracts tensors and metadata. Its rank-1 helper checks a minimum version
+only. It does not implement the runtime or establish v4 compatibility.
+
+### Integration notes
+
 **ds4** — `github.com/antirez/ds4`, `ds4_glp.c` / `ds4_glp.h`
 ([PR #970](https://github.com/antirez/ds4/pull/970)). A C reader with its own
 GGUF v3 parse, feeding the dense layer-indexed direction buffer ds4's
@@ -813,20 +872,17 @@ hook point, layer-map cross-check, base-model pin. It applies at
 `ffn_out_pre_residual` (`--dir-steering-ffn`) or `attn_out_pre_residual`
 (`--dir-steering-attn`), refuses a mismatch unless
 `--dir-steering-allow-hook-mismatch` is passed, and does not implement
-`residual_stream_post_layer`, so vectors published for the two readers below
+`residual_stream_post_layer`, so vectors published for that site
 need that override and a re-tuned scale. `--dir-steering-info FILE` is its
 inspect path (the `test-cvec-inspect` equivalent). `dir-steering/tools/f32_to_glp.py`
 is a stdlib-only producer for ds4's own raw vectors.
 
-**vLLM (this repo)** —
-`lanes/overlay/vllm/models/deepseek_v4/nvidia/model.py`. `_load_gguf_control_vector()`
-reads the file; the apply is in the layer loop. Enabled with
-`WEIGHTLESS_STEER_PATH=/path/to.gguf`, `WEIGHTLESS_STEER_ALPHA`, `WEIGHTLESS_STEER_LAYERS`.
-The live deployment is the Anemll 0.1.1 (vLLM 0.25.2) stack, where the same
-code is applied by `patches/hotfix-dsv4-steering-projective.py` as a boot
-hotfix — that image has no `gguf` package, so the hotfix embeds a minimal
-GGUF v3 reader and runs the identical spec checks (mode, hook point, layer
-cross-check).
+**vLLM (this repo)** — The plugin uses `weightless_steer.container` and
+`weightless_steer.core`. The separate [DeepSeek-V4 boot hotfix](https://github.com/msuiche/weightless/blob/main/patches/hotfix-dsv4-steering-projective.py)
+embeds a minimal GGUF v3 reader for the Anemll 0.1.1 (vLLM 0.25.2) image,
+which lacks the `gguf` package. Its `_load_gguf_control_vector()` checks the
+mode, hook point and layer mapping. Both paths use `WEIGHTLESS_STEER_PATH`,
+`WEIGHTLESS_STEER_ALPHA` and `WEIGHTLESS_STEER_LAYERS`.
 
 One implementation note that cost real time: the direction stack is a **dense
 zero-padded tensor indexed by layer id**, and the op is applied
@@ -841,16 +897,17 @@ becomes a `KeyError` from a stale AOT artifact. All three failure modes look lik
 **SGLang (this repo):** `plugins/sglang/` (package `weightless_sglang`). It reads
 the file with the vLLM plugin's `weightless_steer.container` and applies the
 same gates through `weightless_steer.core`, so the reader rules above are shared
-code, not a copy. It serves `residual_stream_post_layer` on every architecture
-row except DeepSeek-V4, which accepts only `ffn_out_pre_residual` (the FFN write
-before the mHC fold) and refuses a residual-site file. The steering sites are
+code, not a copy. Most adapters serve `residual_stream_post_layer`.
+DeepSeek-V4 accepts only `ffn_out_pre_residual` (the FFN write before the mHC
+fold). DeepSeek-V4.1 also supports `hc_fold_pre_engram` with its companion
+attention writer alongside the residual-site option. The steering sites are
 installed before CUDA-graph capture and read the direction stack and alpha from
 GPU buffers, for the same reason as the note above. Enabled with the same
 `WEIGHTLESS_STEER_PATH`, `WEIGHTLESS_STEER_ALPHA`, `WEIGHTLESS_STEER_LAYERS`.
 Design: `docs/sglang-plugin-design.md`.
 
-**llama.cpp fork** — `github.com/msuiche/llama.cpp` (currently private), on top of the existing
-control vector path:
+**llama.cpp fork** — [msuiche/llama-wasm-glp](https://github.com/msuiche/llama-wasm-glp)
+extends the existing control vector path:
 
 | file | change |
 |---|---|
@@ -858,7 +915,7 @@ control vector path:
 | `src/llama-adapter.cpp` | projective branch in `apply_to()`; norm check in `apply()` |
 | `src/llama-adapter.h` | `mode`, `alpha` on `llama_adapter_cvec` |
 | `src/llama-context.{h,cpp}` | plumb mode/alpha; old entry point wraps the new one as ADD/1.0 |
-| `common/common.{h,cpp}` | read `glp.mode` / `alpha_default` / `hook_point` (legacy `dspark.*` alias accepted); refuse mixing |
+| `common/common.{h,cpp}` | read `glp.mode` / `alpha_default` / `hook_point`; refuse mixing |
 | `tests/test-cvec-project.cpp` | op composition vs a hand-computed projection |
 | `tests/test-cvec-model.cpp` | logit-level checks on a real model + loader refusals |
 | `tests/test-cvec-layer-map.cpp` | pins `direction.N` → layer `N` by measurement |
