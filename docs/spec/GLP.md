@@ -2,7 +2,7 @@
 
 | Specification | GGUF Layer Projection (GLP) |
 |---|---|
-| **Original author and editor:** | Matt Suiche |
+| Original author and editor | Matt Suiche |
 | Status | Living specification |
 | Current format | **v4** (`glp.spec_version = 4`) · [Version history](#version-history) · [Implementations](#implementations) |
 | First internal draft in Weightless | [2026-08-17](https://github.com/msuiche/weightless/commit/1acea8d853c1e1fa07f2f9d73ae68832b1eb58ef) |
