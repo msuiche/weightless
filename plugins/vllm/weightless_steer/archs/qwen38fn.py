@@ -75,12 +75,18 @@ CausalLM names alone would leave the actually-served multimodal arch
 unsteered — the wrapper subclass swaps its language_model.model onto the
 steered inner class instead.
 
-Upstream classes are imported from vllm.models.qwen3_8_flash_next.nvidia.model —
-the day-0 image layout (vllm/vllm-openai:qwen38-flash-next, fork
-1CatAI/1Cat-vLLM) that the hotfix patches and the vendored reference
-mirrors. The PR branch later rehomed the same arch to
-vllm.models.qwen4_exp with the classes renamed Qwen4Exp*; update the
-import when the serving base moves (the PLE patch already probes both).
+Upstream classes are imported from vllm.models.qwen4_exp.nvidia.model when
+the serving base exposes the Qwen4Exp* names (the PR branch layout), otherwise
+from vllm.models.qwen3_8_flash_next.nvidia.model — the day-0 image layout
+(vllm/vllm-openai:qwen38-flash-next, fork 1CatAI/1Cat-vLLM) that the hotfix
+patches and the vendored reference mirrors. Both spellings are aliased to
+the internal Qwen3_8FlashNext* names used below.
+
+The Qwen4ExpModel forward is not the legacy forward: it adds HC sequence
+parallelism (padding mask, shard at entry, sharded deepstack, final
+all-gather), per-layer PLE prefetch, cat-based stream expansion, and MTP
+buffer capture after the SP gather. QWEN4_EXP_LAYOUT selects a separate
+forward copy with the same steering insertion point and mixer guard.
 """
 from __future__ import annotations
 
@@ -88,11 +94,45 @@ from itertools import islice
 
 import torch
 from vllm.distributed import get_pp_group
-from vllm.models.qwen3_8_flash_next.nvidia.model import (
-    Qwen3_8FlashNextForCausalLM,
-    Qwen3_8FlashNextForConditionalGeneration,
-    Qwen3_8FlashNextModel,
-)
+
+_QWEN4_EXP_MODULE = "vllm.models.qwen4_exp.nvidia.model"
+
+try:
+    from vllm.models.qwen4_exp.nvidia.model import (
+        Qwen4ExpForCausalLM as Qwen3_8FlashNextForCausalLM,
+        Qwen4ExpForConditionalGeneration as Qwen3_8FlashNextForConditionalGeneration,
+        Qwen4ExpModel as Qwen3_8FlashNextModel,
+    )
+except ModuleNotFoundError as exc:
+    # Only absence of the Qwen4Exp module chain triggers the legacy fallback;
+    # a missing transitive dependency inside a present Qwen4Exp module raises.
+    if exc.name not in (
+        "vllm.models.qwen4_exp",
+        "vllm.models.qwen4_exp.nvidia",
+        _QWEN4_EXP_MODULE,
+    ):
+        raise
+    from vllm.models.qwen3_8_flash_next.nvidia.model import (
+        Qwen3_8FlashNextForCausalLM,
+        Qwen3_8FlashNextForConditionalGeneration,
+        Qwen3_8FlashNextModel,
+    )
+    QWEN4_EXP_LAYOUT = False
+else:
+    QWEN4_EXP_LAYOUT = True
+
+if QWEN4_EXP_LAYOUT:
+    from vllm import envs
+    from vllm.forward_context import (
+        get_forward_context,
+        is_forward_context_available,
+    )
+    from vllm.models.common.ops.sequence_parallel import (
+        sp_all_gather,
+        sp_padding_mask,
+        sp_shard,
+    )
+
 from vllm.sequence import IntermediateTensors
 
 from .base import SteeredModelMixin, _per_request_enabled
@@ -135,6 +175,36 @@ class SteeredQwen3_8FlashNextModel(Qwen3_8FlashNextModel, SteeredModelMixin):
         return self._steer_core.apply(layer_idx, steer_stream), None, None
 
     def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        deepstack_input_embeds: IntermediateTensors | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        if QWEN4_EXP_LAYOUT:
+            return self._forward_qwen4_exp(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                query_start_loc,
+                ngram_context,
+                deepstack_input_embeds,
+            )
+        return self._forward_legacy(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            query_start_loc,
+            ngram_context,
+            deepstack_input_embeds,
+        )
+
+    def _forward_legacy(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -236,6 +306,166 @@ class SteeredQwen3_8FlashNextModel(Qwen3_8FlashNextModel, SteeredModelMixin):
             multi_hidden, sample_hidden_states, _ = final_mixer.mix(
                 hidden_states
             )
+        if self._mtp_hidden_buffer is not None:
+            # Capture the pre-final-mixer multi-stream hidden state
+            # [T, hc_count*H] for the MTP drafter (zero extra compute:
+            # this tensor is needed by the final mixer regardless).
+            num_tokens = multi_hidden.shape[0]
+            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        return sample_hidden_states
+        # ---- end upstream forward -----------------------------------------
+
+    def _forward_qwen4_exp(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        deepstack_input_embeds: IntermediateTensors | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        # ---- upstream Qwen4ExpModel.forward, verbatim ---------------------
+        if get_pp_group().is_first_rank:
+            if inputs_embeds is not None:
+                hidden_states = inputs_embeds
+            else:
+                if input_ids is None:
+                    raise ValueError("input_ids or inputs_embeds is required")
+                hidden_states = self.embed_input_ids(input_ids)
+            if self.use_hc_sequence_parallel:
+                if (
+                    self.use_sequence_parallel
+                    and envs.VLLM_MOE_SKIP_PADDING
+                    and is_forward_context_available()
+                ):
+                    forward_context = get_forward_context()
+                    forward_context.is_padding = sp_padding_mask(
+                        forward_context.is_padding, hidden_states
+                    )
+                hidden_states = sp_shard(hidden_states)
+            # Expand only the local token rows when SP is enabled. cat hits a
+            # vectorized copy path; repeat lowers to a slow broadcast copy.
+            hidden_states = torch.cat(
+                [hidden_states] * self.config.hc_count, dim=-1
+            )
+        else:
+            if intermediate_tensors is None:
+                raise ValueError("pipeline stage requires intermediate tensors")
+            hidden_states = intermediate_tensors["hidden_states"]
+
+        full_num_tokens = positions.shape[-1]
+        block_output = None
+        injection = None
+        last_layer = None
+        if self.start_layer < self.end_layer:
+            self._start_layer_ple_prefetch(
+                self.layers[self.start_layer],
+                input_ids,
+                query_start_loc,
+                ngram_context,
+            )
+        for layer_idx, layer in islice(
+            enumerate(self.layers), self.start_layer, self.end_layer
+        ):
+            last_layer = layer
+            if layer_idx + 1 < self.end_layer:
+                self._start_layer_ple_prefetch(
+                    self.layers[layer_idx + 1],
+                    input_ids,
+                    query_start_loc,
+                    ngram_context,
+                )
+            hidden_states, block_output, injection = layer(
+                hidden_states=hidden_states,
+                prev_block_output=block_output,
+                prev_injection=injection,
+                positions=positions,
+                input_ids=input_ids,
+                query_start_loc=query_start_loc,
+                ngram_context=ngram_context,
+            )
+            if deepstack_input_embeds is not None and layer_idx < len(
+                deepstack_input_embeds
+            ):
+                deepstack_embed = deepstack_input_embeds[
+                    f"deepstack_input_embeds_{layer_idx}"
+                ]
+                if self.use_hc_sequence_parallel:
+                    deepstack_embed = sp_shard(deepstack_embed)
+                deepstack_embed = (
+                    deepstack_embed.unsqueeze(-2)
+                    .expand(
+                        *deepstack_embed.shape[:-1],
+                        self.config.hc_count,
+                        self.config.hidden_size,
+                    )
+                    .flatten(-2)
+                )
+                # Deepstack is an external addition to the materialized
+                # multi-stream state and therefore terminates delayed combine.
+                hidden_states = layer.mlp_hyper_connection.combine(
+                    hidden_states, block_output, injection
+                )
+                block_output = None
+                injection = None
+                hidden_states = hidden_states + deepstack_embed
+            # [weightless-steer] the one added block: unconditional per-layer
+            # projection on the materialized post-layer multi-stream
+            # [T, hc_count*hidden] (zero stack rows make it a numeric no-op
+            # on unsteered layers). The `block_output is None` guard is
+            # structural, not steering state: it fires only when the
+            # deepstack branch above already materialized the state, so the
+            # traced graph is identical for every layer set.
+            hidden_states, block_output, injection = (
+                self._steer_delayed_combine(
+                    layer_idx, layer, hidden_states, block_output, injection
+                )
+            )
+
+        if not get_pp_group().is_last_rank:
+            # PP transports one tensor, not the delayed HC tuple. Materialize
+            # with the HC module that produced the pending injection.
+            if last_layer is not None and block_output is not None:
+                hidden_states = last_layer.mlp_hyper_connection.combine(
+                    hidden_states, block_output, injection
+                )
+            return IntermediateTensors({"hidden_states": hidden_states})
+
+        # The final mixer consumes the last pending combine and returns both
+        # the sampled single stream and the materialized multi-stream state.
+        final_mixer = self.hyper_connection_mixer
+        assert final_mixer is not None
+        # [weightless-steer] mixer guard: the unconditional apply consumed
+        # the last layer's pending combine, so the mixer takes its mix()
+        # path — the same input path for an already-materialized state
+        # (multi_hidden is the materialized multi-stream itself).
+        if block_output is not None:
+            multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
+                hidden_states, block_output, injection
+            )
+        else:
+            multi_hidden, sample_hidden_states, _ = final_mixer.mix(
+                hidden_states
+            )
+        if self.use_hc_sequence_parallel:
+            if self._mtp_hidden_buffer is not None:
+                # Gather LM-head and MTP states together when both are needed.
+                hidden_size = self.config.hidden_size
+                packed_hidden_states = torch.cat(
+                    [sample_hidden_states, multi_hidden], dim=-1
+                )
+                packed_hidden_states = sp_all_gather(packed_hidden_states)[
+                    :full_num_tokens
+                ]
+                sample_hidden_states, multi_hidden = packed_hidden_states.split(
+                    [hidden_size, self.config.hc_count * hidden_size], dim=-1
+                )
+                sample_hidden_states = sample_hidden_states.contiguous()
+            else:
+                sample_hidden_states = sp_all_gather(sample_hidden_states)[
+                    :full_num_tokens
+                ]
         if self._mtp_hidden_buffer is not None:
             # Capture the pre-final-mixer multi-stream hidden state
             # [T, hc_count*H] for the MTP drafter (zero extra compute:

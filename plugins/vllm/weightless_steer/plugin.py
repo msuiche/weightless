@@ -52,6 +52,8 @@ SHADOWED_ARCHS = {
     # wrapper instantiates its language model directly, so the CausalLM
     # shadow alone would not cover it. The image registers both Qwen4Exp*
     # and Qwen3_8FlashNext* names (preflight-verified).
+    "Qwen4MoeForConditionalGeneration":
+        "weightless_steer.archs.qwen38fn:SteeredQwen3_8FlashNextForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration":
         "weightless_steer.archs.qwen38fn:SteeredQwen3_8FlashNextForConditionalGeneration",
     "Qwen4ExpForCausalLM":
