@@ -70,6 +70,8 @@ MLP_BIAS = [np.random.default_rng(700 + i).standard_normal(
 MIXER_SCALE = np.random.default_rng(800).standard_normal(HC).astype(np.float32)
 MIXER_BIAS = (np.random.default_rng(801).standard_normal(STREAM_WIDTH)
               .astype(np.float32) * 0.1)
+PLE_BIASES = [np.random.default_rng(900 + i).standard_normal(
+    STREAM_WIDTH).astype(np.float32) * 0.2 for i in range(NUM_LAYERS)]
 
 
 class FakeHC(nn.Module):
@@ -126,6 +128,15 @@ class FakeQwen38DecoderLayer(nn.Module):
     def forward(self, hidden_states, prev_block_output, prev_injection,
                 positions, *, input_ids, query_start_loc, ngram_context):
         attn_hc = self.attn_hyper_connection
+        ple = getattr(self, "ple", None)
+        if ple is not None:
+            if prev_block_output is not None:
+                hidden_states = attn_hc.combine(
+                    hidden_states, prev_block_output, prev_injection)
+                prev_block_output = None
+                prev_injection = None
+            hidden_states = ple(hidden_states, input_ids, query_start_loc,
+                                ngram_context)
         if prev_block_output is not None and prev_injection is not None:
             hidden_states, block_input, injection = attn_hc.combine_and_mix(
                 hidden_states, prev_block_output, prev_injection)
@@ -185,6 +196,79 @@ class FakeQwen38ForConditionalGeneration(nn.Module):
             input_ids, positions, intermediate_tensors, inputs_embeds, **kw)
 
 
+class FakeQwen4PLE:
+    """Minimal PLE layer: records prefetch/forward and adds a stream bias."""
+
+    def __init__(self, layer_idx, events):
+        self.layer_idx = layer_idx
+        self.events = events
+        self.prefetch_inputs = []
+        self.forward_inputs = []
+
+    def start_prefetch(self, input_ids, query_start_loc, ngram_context):
+        self.events.append(("prefetch", self.layer_idx))
+        self.prefetch_inputs.append(
+            (input_ids, query_start_loc, ngram_context))
+
+    def __call__(self, hidden_states, input_ids, query_start_loc,
+                 ngram_context):
+        self.events.append(("forward", self.layer_idx))
+        self.forward_inputs.append(
+            (input_ids, query_start_loc, ngram_context))
+        return hidden_states + torch.from_numpy(PLE_BIASES[self.layer_idx])
+
+
+class FakeQwen4Model(FakeQwen38Model):
+    """Distinct alias target for vllm.models.qwen4_exp.nvidia.model.Qwen4ExpModel.
+
+    Adds the Qwen4Exp-specific model hooks and optional PLE/MTP/HC-SP
+    behaviors driven by hf_config fake_* flags.
+    """
+
+    def __init__(self, *, vllm_config, prefix=""):
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        hf = vllm_config.model_config.hf_config
+        self.use_hc_sequence_parallel = getattr(hf, "fake_hc_sp", False)
+        self.use_sequence_parallel = False
+        self.ple_events = []
+        self.ple_layers = {}
+        if getattr(hf, "fake_ple", False):
+            for layer in self.layers:
+                ple = FakeQwen4PLE(layer.layer_idx, self.ple_events)
+                layer.ple = ple
+                self.ple_layers[layer.layer_idx] = ple
+        if getattr(hf, "fake_mtp", False):
+            self._mtp_hidden_buffer = torch.zeros(
+                MAX_NUM_TOKENS, STREAM_WIDTH,
+                dtype=vllm_config.model_config.dtype)
+
+    @staticmethod
+    def _start_layer_ple_prefetch(layer, input_ids, query_start_loc,
+                                  ngram_context):
+        ple = getattr(layer, "ple", None)
+        if ple is None:
+            return
+        if input_ids is None or query_start_loc is None or ngram_context is None:
+            raise RuntimeError("PLE inputs were not prepared")
+        ple.start_prefetch(input_ids, query_start_loc, ngram_context)
+
+
+class FakeQwen4ForCausalLM(FakeQwen38ForCausalLM):
+    """Distinct alias target for Qwen4ExpForCausalLM."""
+
+    def __init__(self, *, vllm_config, prefix=""):
+        nn.Module.__init__(self)
+        self.model = FakeQwen4Model(vllm_config=vllm_config)
+
+
+class FakeQwen4ForConditionalGeneration(FakeQwen38ForConditionalGeneration):
+    """Distinct alias target for Qwen4ExpForConditionalGeneration."""
+
+    def __init__(self, *, vllm_config, prefix="model"):
+        nn.Module.__init__(self)
+        self.language_model = FakeQwen4ForCausalLM(vllm_config=vllm_config)
+
+
 class _PPGroup:
     """Mutable PP state: tests flip the ranks to exercise the mid-stack and
     transport branches."""
@@ -196,13 +280,14 @@ MAX_NUM_TOKENS = 16
 MAX_NUM_REQS = 4
 
 
-def _vllm_config():
+def _vllm_config(**hf_flags):
     return types.SimpleNamespace(
         model_config=types.SimpleNamespace(
             hf_config=types.SimpleNamespace(
                 hidden_size=HIDDEN,
                 num_hidden_layers=NUM_LAYERS,
                 hc_count=HC,
+                **hf_flags,
             ),
             dtype=torch.float32,
         ),
@@ -216,15 +301,108 @@ def _vllm_config():
     )
 
 
-def _import_adapter():
-    """Install vllm stubs in sys.modules and import the adapter fresh."""
+LEGACY_MODULE = "vllm.models.qwen3_8_flash_next.nvidia.model"
+QWEN4_MODULE = "vllm.models.qwen4_exp.nvidia.model"
+QWEN4_ROOT = "vllm.models.qwen4_exp"
+QWEN4_NVIDIA = "vllm.models.qwen4_exp.nvidia"
+SP_MODULE = "vllm.models.common.ops.sequence_parallel"
+
+STUB_MODULE_NAMES = (
+    "vllm",
+    "vllm.envs",
+    "vllm.forward_context",
+    "vllm.models",
+    "vllm.models.common",
+    "vllm.models.common.ops",
+    SP_MODULE,
+    "vllm.models.qwen3_8_flash_next",
+    "vllm.models.qwen3_8_flash_next.nvidia",
+    LEGACY_MODULE,
+    QWEN4_ROOT,
+    QWEN4_NVIDIA,
+    QWEN4_MODULE,
+    "vllm.distributed",
+    "vllm.sequence",
+)
+
+
+def _package(name):
+    mod = types.ModuleType(name)
+    mod.__path__ = []
+    return mod
+
+
+def _import_adapter(layout="legacy"):
+    """Install vllm stubs in sys.modules and import the adapter fresh.
+
+    layout="legacy": only the day-0 qwen3_8_flash_next module exists.
+    layout="qwen4_partial": qwen4_exp package exists but its nvidia.model
+        submodule does not; the strict ModuleNotFoundError fallback applies.
+    layout="qwen4": qwen4_exp.nvidia.model exists alongside the legacy one
+        (Qwen4Exp* must win when both are importable).
+    """
+    for name in STUB_MODULE_NAMES:
+        sys.modules.pop(name, None)
     stubs = {}
-    mod = types.ModuleType("vllm.models.qwen3_8_flash_next.nvidia.model")
-    mod.Qwen3_8FlashNextModel = FakeQwen38Model
-    mod.Qwen3_8FlashNextForCausalLM = FakeQwen38ForCausalLM
-    mod.Qwen3_8FlashNextForConditionalGeneration = (
+    vllm = _package("vllm")
+    stubs["vllm"] = vllm
+    stubs["vllm.models"] = _package("vllm.models")
+
+    legacy_pkg = "vllm.models.qwen3_8_flash_next"
+    stubs[legacy_pkg] = _package(legacy_pkg)
+    stubs[f"{legacy_pkg}.nvidia"] = _package(f"{legacy_pkg}.nvidia")
+    legacy = types.ModuleType(LEGACY_MODULE)
+    legacy.Qwen3_8FlashNextModel = FakeQwen38Model
+    legacy.Qwen3_8FlashNextForCausalLM = FakeQwen38ForCausalLM
+    legacy.Qwen3_8FlashNextForConditionalGeneration = (
         FakeQwen38ForConditionalGeneration)
-    stubs["vllm.models.qwen3_8_flash_next.nvidia.model"] = mod
+    stubs[LEGACY_MODULE] = legacy
+
+    if layout in ("qwen4", "qwen4_partial"):
+        stubs[QWEN4_ROOT] = _package(QWEN4_ROOT)
+    if layout == "qwen4":
+        stubs[QWEN4_NVIDIA] = _package(QWEN4_NVIDIA)
+        qwen4 = types.ModuleType(QWEN4_MODULE)
+        qwen4.Qwen4ExpModel = FakeQwen4Model
+        qwen4.Qwen4ExpForCausalLM = FakeQwen4ForCausalLM
+        qwen4.Qwen4ExpForConditionalGeneration = (
+            FakeQwen4ForConditionalGeneration)
+        stubs[QWEN4_MODULE] = qwen4
+        envs_mod = types.ModuleType("vllm.envs")
+        envs_mod.VLLM_MOE_SKIP_PADDING = False
+        stubs["vllm.envs"] = envs_mod
+        vllm.envs = envs_mod
+        forward_context = types.ModuleType("vllm.forward_context")
+        forward_context.is_forward_context_available = lambda: False
+        forward_context.get_forward_context = lambda: None
+        stubs["vllm.forward_context"] = forward_context
+        stubs["vllm.models.common"] = _package("vllm.models.common")
+        stubs["vllm.models.common.ops"] = _package("vllm.models.common.ops")
+        sp_mod = types.ModuleType(SP_MODULE)
+        sp_mod.shard_calls = []
+        sp_mod.gather_calls = []
+        sp_mod.reduce_calls = []
+
+        def sp_shard(x):
+            sp_mod.shard_calls.append(tuple(x.shape))
+            return x
+
+        def sp_all_gather(x):
+            sp_mod.gather_calls.append(tuple(x.shape))
+            return x
+
+        def sp_reduce_scatter(x):
+            sp_mod.reduce_calls.append(tuple(x.shape))
+            return x
+
+        sp_mod.sp_shard = sp_shard
+        sp_mod.sp_all_gather = sp_all_gather
+        sp_mod.sp_reduce_scatter = sp_reduce_scatter
+        sp_mod.sp_padding_mask = lambda mask, x: mask
+        stubs[SP_MODULE] = sp_mod
+    elif layout not in ("legacy", "qwen4_partial"):
+        raise ValueError(layout)
+
     distributed = types.ModuleType("vllm.distributed")
     distributed.get_pp_group = lambda: _PPGroup
     stubs["vllm.distributed"] = distributed
@@ -243,7 +421,7 @@ def _norm_dir(d):
 
 
 def manual_forward(embed, dirs, alpha, layers=range(NUM_LAYERS),
-                   steer_layers=None):
+                   steer_layers=None, ple_biases=None, return_stream=False):
     """Hand-computed steered forward over the flat widened stream.
 
     embed is the already-widened [T, C*H] entry state (the model's first
@@ -264,6 +442,8 @@ def manual_forward(embed, dirs, alpha, layers=range(NUM_LAYERS),
         if prev is not None:
             bo, inj = prev
             s = s + (bo.unsqueeze(1) * attn_hc_scale).flatten(-2) + inj
+        if ple_biases is not None:
+            s = s + torch.from_numpy(ple_biases[i])
         block_input = s.view(s.shape[0], HC, HIDDEN).mean(dim=1)
         attn_out = block_input + torch.from_numpy(ATTN_WRITES[i])
         s = s + (attn_out.unsqueeze(1) * mlp_hc_scale).flatten(-2) + attn_bias
@@ -276,13 +456,17 @@ def manual_forward(embed, dirs, alpha, layers=range(NUM_LAYERS),
             stream = stream - alpha * (stream @ d).unsqueeze(-1) * d
         s = stream
         prev = None
+    if return_stream:
+        return s
     return s.view(s.shape[0], HC, HIDDEN).mean(dim=1)
 
 
 class SteeredForwardTests(unittest.TestCase):
+    VLLM_LAYOUT = "legacy"
+
     def setUp(self):
-        self.adapter = _import_adapter()
         self.addCleanup(self._unimport)
+        self.adapter = _import_adapter(self.VLLM_LAYOUT)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "vec.gguf")
@@ -295,8 +479,7 @@ class SteeredForwardTests(unittest.TestCase):
 
     def _unimport(self):
         sys.modules.pop("weightless_steer.archs.qwen38fn", None)
-        for name in ("vllm.models.qwen3_8_flash_next.nvidia.model",
-                     "vllm.distributed", "vllm.sequence"):
+        for name in STUB_MODULE_NAMES:
             sys.modules.pop(name, None)
 
     def write_vector(self, layers, alpha="1.0", width=STREAM_WIDTH):
@@ -333,6 +516,25 @@ class SteeredForwardTests(unittest.TestCase):
     def widen(self, embed):
         """The first-rank entry transform: repeat(1, hc_count)."""
         return embed.repeat(1, HC)
+
+    def test_aliases_come_from_selected_module(self):
+        if self.VLLM_LAYOUT == "qwen4":
+            expected = (FakeQwen4Model, FakeQwen4ForCausalLM,
+                        FakeQwen4ForConditionalGeneration)
+        else:
+            expected = (FakeQwen38Model, FakeQwen38ForCausalLM,
+                        FakeQwen38ForConditionalGeneration)
+        self.assertIs(self.adapter.Qwen3_8FlashNextModel, expected[0])
+        self.assertIs(self.adapter.Qwen3_8FlashNextForCausalLM, expected[1])
+        self.assertIs(
+            self.adapter.Qwen3_8FlashNextForConditionalGeneration, expected[2])
+        self.assertTrue(issubclass(self.adapter.SteeredQwen3_8FlashNextModel,
+                                   expected[0]))
+        self.assertTrue(issubclass(
+            self.adapter.SteeredQwen3_8FlashNextForCausalLM, expected[1]))
+        self.assertTrue(issubclass(
+            self.adapter.SteeredQwen3_8FlashNextForConditionalGeneration,
+            expected[2]))
 
     def test_forward_applies_projection_per_layer(self):
         layers = (1, 3)
@@ -615,6 +817,111 @@ class SteeredForwardTests(unittest.TestCase):
                    good_tensors(layers=(1, 2), width=STREAM_WIDTH))
         with self.assertRaisesRegex(ValueError, "layer_ids_zero_based"):
             self.build(WEIGHTLESS_STEER_PATH=self.path)
+
+
+class Qwen4ExpImportTests(SteeredForwardTests):
+    """The same steered-forward suite with qwen4_exp importable.
+
+    Both modules are stubbed: the adapter must prefer the Qwen4Exp* names
+    and run identically through those classes.
+    """
+
+    VLLM_LAYOUT = "qwen4"
+
+    def build_qwen4(self, **hf_flags):
+        with mock.patch.dict(os.environ,
+                             {"WEIGHTLESS_STEER_PATH": self.path}):
+            return self.adapter.SteeredQwen3_8FlashNextForCausalLM(
+                vllm_config=_vllm_config(**hf_flags))
+
+    def test_ple_prefetch_and_steering(self):
+        layers = (1,)
+        self.write_vector(layers, alpha="1.0")
+        model = self.build_qwen4(fake_ple=True)
+        inner = model.model
+        embed = torch.randn(5, HIDDEN)
+        input_ids = torch.arange(5)
+        positions = torch.arange(5)
+        query_start_loc = torch.arange(6)
+        ngram_context = torch.arange(5)
+        with torch.no_grad():
+            out = model(input_ids, positions, inputs_embeds=embed,
+                        query_start_loc=query_start_loc,
+                        ngram_context=ngram_context)
+        self.assertEqual(
+            inner.ple_events,
+            [("prefetch", 0), ("prefetch", 1), ("forward", 0),
+             ("prefetch", 2), ("forward", 1), ("prefetch", 3),
+             ("forward", 2), ("forward", 3)],
+        )
+        for ple in inner.ple_layers.values():
+            self.assertEqual(ple.prefetch_inputs,
+                             [(input_ids, query_start_loc, ngram_context)])
+            self.assertEqual(ple.forward_inputs,
+                             [(input_ids, query_start_loc, ngram_context)])
+        want = manual_forward(self.widen(embed), self.file_dirs(layers),
+                              alpha=1.0, ple_biases=PLE_BIASES)
+        self.assertTrue(torch.allclose(out, want, atol=1e-4),
+                        f"max err {(out - want).abs().max()}")
+        unsteered = manual_forward(self.widen(embed), {}, alpha=0.0,
+                                   ple_biases=PLE_BIASES)
+        self.assertFalse(torch.allclose(out, unsteered, atol=1e-4))
+
+    def test_mtp_hidden_buffer_captures_steered_stream(self):
+        layers = (1, 3)
+        self.write_vector(layers, alpha="1.0")
+        model = self.build_qwen4(fake_mtp=True)
+        inner = model.model
+        self.assertIsNotNone(inner._mtp_hidden_buffer)
+        embed = torch.randn(5, HIDDEN)
+        positions = torch.arange(5)
+        with torch.no_grad():
+            out = model(None, positions, inputs_embeds=embed)
+        stream = manual_forward(self.widen(embed), self.file_dirs(layers),
+                                alpha=1.0, return_stream=True)
+        want = stream.view(stream.shape[0], HC, HIDDEN).mean(dim=1)
+        self.assertTrue(torch.allclose(out, want, atol=1e-4),
+                        f"max err {(out - want).abs().max()}")
+        self.assertTrue(torch.allclose(
+            inner._mtp_hidden_buffer[:5], stream, atol=1e-4),
+            f"mtp err {(inner._mtp_hidden_buffer[:5] - stream).abs().max()}")
+        self.assertTrue(torch.all(inner._mtp_hidden_buffer[5:] == 0))
+
+    def test_hc_sequence_parallel_gathers_before_mtp_capture(self):
+        layers = (1,)
+        self.write_vector(layers, alpha="1.0")
+        model = self.build_qwen4(fake_mtp=True, fake_hc_sp=True)
+        inner = model.model
+        embed = torch.randn(5, HIDDEN)
+        positions = torch.arange(5)
+        with torch.no_grad():
+            out = model(None, positions, inputs_embeds=embed)
+        sp_mod = sys.modules[SP_MODULE]
+        self.assertEqual(sp_mod.shard_calls, [(5, HIDDEN)])
+        self.assertEqual(sp_mod.gather_calls, [(5, HIDDEN + STREAM_WIDTH)])
+        stream = manual_forward(self.widen(embed), self.file_dirs(layers),
+                                alpha=1.0, return_stream=True)
+        want = stream.view(stream.shape[0], HC, HIDDEN).mean(dim=1)
+        self.assertTrue(torch.allclose(out, want, atol=1e-4),
+                        f"max err {(out - want).abs().max()}")
+        self.assertTrue(torch.allclose(
+            inner._mtp_hidden_buffer[:5], stream, atol=1e-4),
+            f"mtp err {(inner._mtp_hidden_buffer[:5] - stream).abs().max()}")
+
+
+class Qwen4PartialImportTests(unittest.TestCase):
+    """qwen4_exp package present but its nvidia.model submodule missing."""
+
+    def test_missing_nvidia_model_falls_back_to_legacy(self):
+        sys.modules.pop("weightless_steer.archs.qwen38fn", None)
+        try:
+            adapter = _import_adapter("qwen4_partial")
+            self.assertFalse(adapter.QWEN4_EXP_LAYOUT)
+            self.assertIs(adapter.Qwen3_8FlashNextModel, FakeQwen38Model)
+        finally:
+            sys.modules.pop("weightless_steer.archs.qwen38fn", None)
+            for name in STUB_MODULE_NAMES:
+                sys.modules.pop(name, None)
 
 
 class StructureTests(unittest.TestCase):
