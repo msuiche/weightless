@@ -317,7 +317,31 @@ LANES = [
          hotfix="hotfix-dsv4vl-steering-projective.py",
          watch_key="dsv4vl",
          port=8888),
+
+    dict(name="Qwen4-35B-A3B TP=1 serving — single DGX Spark, GLP-39",
+         # Local lane: the stock Qwen4-35B-A3B-NVFP4 stack that ran on this
+         # node before weightless, flags preserved verbatim (fp8 KV + fp8
+         # indexer KV, MTP-2, engram offload off, 262K ctx). Steering is the
+         # published GLP-39 vector served by the vLLM plugin mounted into the
+         # container at boot (fail-closed); WEIGHTLESS_STEER_PATH empty =
+         # stock vLLM entrypoint.
+         example="lanes/qwen4/.env.qwen4.example",
+         target="lanes/qwen4/.env.qwen4",
+         steer_key="WEIGHTLESS_STEER_PATH",
+         structure_test="tests/structure/test-qwen4-steering-structure.py",
+         vector_repo="msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39",
+         vector_revision="d1a5dea6131c7b7766603cb7d9e406b2227bf9f6",
+         steer_modes=None,
+         nodes=1,
+         remote_dir="qwen4",
+         recipe_files=[".env.qwen4", "serve-qwen4.sh"],
+         start_script="serve-qwen4.sh",
+         model_repo="GBNetwork/Qwen4-35B-A3B-NVFP4",
+         docker_image="vllm/vllm-openai:qwen4-arm64-cu132@sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67",
+         image_key="QWEN4_IMAGE",
+         port=8888),
 ]
+
 PLACEHOLDER_HINTS = {
     "head-ip": ("Head node IP or hostname", ""),
     "worker-ip": ("Worker node IP or hostname", ""),
@@ -709,7 +733,7 @@ def asset_commands(lane_idx, values, ssh_host=None):
                   '"$HOME/.cache/weightless-hf/bin/hf" download ' + quoted + '; }')
     if not local_model:
         revision = (env.get("DSPARK_REVISION") if lane_idx in (0, 10)
-                    else env.get("MODEL_REVISION") if lane_idx in (6, 7) else None)
+                    else env.get("MODEL_REVISION") if lane_idx in (6, 7, 11) else None)
         args = [repo, "--cache-dir", cache]
         if revision:
             args += ["--revision", revision]
@@ -767,8 +791,11 @@ def asset_commands(lane_idx, values, ssh_host=None):
         steer = env.get(lane["steer_key"], "")
         if steer:
             fname = os.path.basename(steer)
+            vector_args = [lane["vector_repo"], fname, "--local-dir", node_cache]
+            if lane.get("vector_revision"):
+                vector_args += ["--revision", lane["vector_revision"]]
             add(f"download GLP vector on {label}: {lane['vector_repo']}",
-                dl([lane["vector_repo"], fname, "--local-dir", node_cache]), worker)
+                dl(vector_args), worker)
             if lane_idx == 1:
                 dest = env["MODELS"] + "/cvec"
                 add("stage Qwen vector in the /models mount",
@@ -984,9 +1011,32 @@ def deploy_commands(lane_idx, values, ssh_host=None):
                 ("sync steering hotfix",
                  ["scp", os.path.join(HERE, "patches", hotfix),
                   f"{host}:{remote}/patches/"]))
+        # Plugin sources mounted by the serve script live beside the repo-
+        # shaped recipe on the remote (e.g. qwen4/plugins/...). DEPLOY_MAP is
+        # the single source of truth for which files belong there.
+        plugin_files = [(local, rem) for local, rem in DEPLOY_MAP.get(lane_idx, [])
+                        if rem.startswith(f"{remote}/plugins/")]
+        if plugin_files:
+            dirs = sorted({os.path.dirname(rem) for _, rem in plugin_files})
+            steps.append(
+                (f"prepare {host}:{remote}/plugins/",
+                 ["ssh", host, "mkdir -p " + " ".join(dirs)]))
+            for rdir in dirs:
+                group = [local for local, rem in plugin_files
+                         if os.path.dirname(rem) == rdir]
+                steps.append(
+                    (f"sync plugin files ({rdir}/)",
+                     ["scp", *[os.path.join(HERE, local) for local in group],
+                      f"{host}:{rdir}/"]))
+        boot = f"bash {remote}/{recipe}/{lane['start_script']}"
+        # qwen4's boot may replace a stale same-lane container left by a
+        # confirmed wizard redeploy; direct launches still refuse without
+        # the explicit flag.
+        if lane_idx == 11:
+            boot += " --replace"
         steps.append(
             ("boot the container",
-             ["ssh", host, f"bash {remote}/{recipe}/{lane['start_script']}"]))
+             ["ssh", host, boot]))
         steps[-1:-1] = harden_steps(host)
         return steps
     host = f"{user}@{ssh_host or '<node-host>'}"
@@ -1073,12 +1123,26 @@ DEPLOY_MAP = {
          ("lanes/dsv4vl/docker-compose.dsv4vl.yml", "dspark-dsv4vl/docker-compose.dsv4vl.yml"),
          ("lanes/dsv4vl/start-dsv4-vl-dspark.sh", "dspark-dsv4vl/start-dsv4-vl-dspark.sh"),
          ("patches/hotfix-dsv4vl-steering-projective.py", "dspark-dsv4vl/patches/hotfix-dsv4vl-steering-projective.py")],
+    11: [("lanes/qwen4/.env.qwen4", "qwen4/lanes/qwen4/.env.qwen4"),
+         ("lanes/qwen4/serve-qwen4.sh", "qwen4/lanes/qwen4/serve-qwen4.sh"),
+         ("plugins/vllm/pyproject.toml", "qwen4/plugins/vllm/pyproject.toml"),
+         ("plugins/vllm/README.md", "qwen4/plugins/vllm/README.md"),
+         ("plugins/vllm/weightless_steer/__init__.py", "qwen4/plugins/vllm/weightless_steer/__init__.py"),
+         ("plugins/vllm/weightless_steer/plugin.py", "qwen4/plugins/vllm/weightless_steer/plugin.py"),
+         ("plugins/vllm/weightless_steer/container.py", "qwen4/plugins/vllm/weightless_steer/container.py"),
+         ("plugins/vllm/weightless_steer/core.py", "qwen4/plugins/vllm/weightless_steer/core.py"),
+         ("plugins/vllm/weightless_steer/archs/__init__.py", "qwen4/plugins/vllm/weightless_steer/archs/__init__.py"),
+         ("plugins/vllm/weightless_steer/archs/base.py", "qwen4/plugins/vllm/weightless_steer/archs/base.py"),
+         ("plugins/vllm/weightless_steer/archs/qwen38fn.py", "qwen4/plugins/vllm/weightless_steer/archs/qwen38fn.py"),
+         ("plugins/runtime/weightless_runtime/__init__.py", "qwen4/plugins/runtime/weightless_runtime/__init__.py"),
+         ("plugins/runtime/weightless_runtime/controls.py", "qwen4/plugins/runtime/weightless_runtime/controls.py"),
+         ("plugins/runtime/weightless_runtime/telemetry.py", "qwen4/plugins/runtime/weightless_runtime/telemetry.py")],
 }
 
 
 CONTAINER_GREP = {0: "deepseek", 1: "qwen38", 2: "qwen38fn", 3: "glm53",
                   4: "inkling-sm121", 5: "glm53tp2", 6: "nemotron35", 7: "museglimmer",
-                  9: "visionexp", 10: "vision-vl"}
+                  9: "visionexp", 10: "vision-vl", 11: "qwen4"}
 
 
 def current_lanes(output):
