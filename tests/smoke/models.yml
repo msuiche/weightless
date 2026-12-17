@@ -113,6 +113,18 @@ providers:
           supportsReasoningEffort: false
           maxTokensField: max_tokens
           supportsToolChoice: false
+      - id: qwen4-35b-a3b
+        name: Qwen4-35B-A3B NVFP4 GLP-39 (1x DGX Spark, :8888)
+        baseUrl: http://localhost:8888/v1
+        reasoning: true
+        input: [text]
+        contextWindow: 262144
+        maxTokens: 16384
+        compat:
+          supportsDeveloperRole: false
+          supportsReasoningEffort: false
+          maxTokensField: max_tokens
+          supportsToolChoice: false
       - id: muse-glimmer-nvfp4
         name: Muse-Glimmer-30B NVFP4 (1x DGX Spark, :8084)
         baseUrl: http://localhost:8084/v1
