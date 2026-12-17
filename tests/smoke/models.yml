@@ -102,6 +102,18 @@ providers:
           maxTokensField: max_tokens
           supportsToolChoice: false
       - id: qwen38-nvfp4
+      - id: qwen4-35b-a3b
+        name: Qwen4-35B-A3B NVFP4 (1x DGX Spark, :8888)
+        baseUrl: http://localhost:8888/v1
+        reasoning: true
+        input: [text]
+        contextWindow: 262144
+        maxTokens: 16384
+        compat:
+          supportsDeveloperRole: false
+          supportsReasoningEffort: false
+          maxTokensField: max_tokens
+          supportsToolChoice: false
         name: Qwen3.8-27B NVFP4 GLP-49 (1x DGX Spark, :8078)
         baseUrl: http://localhost:8078/v1
         reasoning: true
