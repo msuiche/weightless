@@ -317,7 +317,27 @@ LANES = [
          hotfix="hotfix-dsv4vl-steering-projective.py",
          watch_key="dsv4vl",
          port=8888),
+
+    dict(name="Qwen4-35B-A3B TP=1 serving — single DGX Spark",
+         # Local lane: the stock Qwen4-35B-A3B-NVFP4 stack that ran on this
+         # node before weightless, flags preserved verbatim (fp8 KV + fp8
+         # indexer KV, MTP-2, engram offload off, 262K ctx). No GLP vector
+         # for qwen4 yet, so the wizard offers no steering here.
+         example="lanes/qwen4/.env.qwen4.example",
+         target="lanes/qwen4/.env.qwen4",
+         steer_key="WEIGHTLESS_GLP",
+         steer_modes=None,
+         steering_supported=False,
+         nodes=1,
+         remote_dir="qwen4",
+         recipe_files=[".env.qwen4", "serve-qwen4.sh"],
+         start_script="serve-qwen4.sh",
+         model_repo="HisyamN/Qwen4-35B-A3B-NVFP4",
+         docker_image="vllm/vllm-openai:qwen4-arm64-cu132",
+         image_key="QWEN4_IMAGE",
+         port=8888),
 ]
+
 PLACEHOLDER_HINTS = {
     "head-ip": ("Head node IP or hostname", ""),
     "worker-ip": ("Worker node IP or hostname", ""),
