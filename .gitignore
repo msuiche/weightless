@@ -26,3 +26,6 @@ __pycache__/
 build/
 dist/
 lanes/*/weightless.local.json
+
+# Rust build output
+weightless-glp-rs/target/
