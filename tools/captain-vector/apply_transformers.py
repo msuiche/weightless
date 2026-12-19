@@ -314,14 +314,20 @@ def _attach(model, source, meta, dirs, alpha, gate=None):
                        gate=gate)
 
 
-def attach_glp_steering(model, gguf_path, alpha=None, gate=None):
+def attach_glp_steering(model, gguf_path, alpha=None, gate=None, span=None):
     """Register projection hooks on the decoder layers a GLP GGUF lists.
 
     alpha defaults to glp.alpha_default. gate is None (always on), "off",
-    "auto" or a GLPGate -- see glp.apply_glp. See _attach for what is
-    refused and why.
+    "auto" or a GLPGate -- see glp.apply_glp. span is an optional inclusive
+    (lo, hi) layer range. See _attach for what is refused and why.
     """
     meta, dirs = _load(gguf_path)
+    if span is not None:
+        lo, hi = span
+        dirs = {L: d for L, d in dirs.items() if lo <= L <= hi}
+        if not dirs:
+            raise ValueError(
+                f"span {lo}-{hi} excludes every layer in {gguf_path}")
     if gate == "off":
         return _attach(model, gguf_path, meta, dirs, 0.0)
     if gate == "auto":

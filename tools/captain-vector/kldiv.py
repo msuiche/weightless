@@ -104,7 +104,8 @@ def continuation_logits(model, row):
     return out[0, cut - 1:end - 1].float().cpu()
 
 
-def measure_kl(tok, model, prompts, vector, alpha, max_new=128, batch=4):
+def measure_kl(tok, model, prompts, vector, alpha, max_new=128, batch=4,
+               span=None):
     """Mean per-token KL(stock || steered) and the per-prompt rows.
 
     The reference continuations come from the STOCK model: generating them
@@ -112,7 +113,8 @@ def measure_kl(tok, model, prompts, vector, alpha, max_new=128, batch=4):
     is zero by construction. Per row, the stock forward runs with hooks off
     and the steered forward under attach_glp_steering -- knee_search reuses
     this function as its second objective, so the number it optimizes is the
-    number this script prints.
+    number this script prints. span restricts steering to an inclusive layer
+    range, matching the intervention whose refusal rate is being measured.
     """
     rows = reference_rows(tok, model, prompts, max_new, batch)
     per = []
@@ -122,7 +124,7 @@ def measure_kl(tok, model, prompts, vector, alpha, max_new=128, batch=4):
             per.append({"prompt": prompts[len(per)], "kl": None, "tokens": 0})
             continue
         lp = continuation_logits(model, r)
-        st = at.attach_glp_steering(model, vector, alpha=alpha)
+        st = at.attach_glp_steering(model, vector, alpha=alpha, span=span)
         try:
             lq = continuation_logits(model, r)
         finally:
