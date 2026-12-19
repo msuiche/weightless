@@ -75,6 +75,13 @@ SHADOWED_ARCHS = {
         "weightless_steer.archs.inkling:SteeredInklingForCausalLM",
     "InklingForConditionalGeneration":
         "weightless_steer.archs.inkling:SteeredInklingForConditionalGeneration",
+    # Mistral-5-Nano (NemoChonk-Nano-95B-A7B-Preview) declares the
+    # multimodal wrapper arch; that wrapper builds its language model
+    # through init_vllm_registered_model (a genuine ModelRegistry lookup
+    # keyed on hf_config.text_config.architectures), so shadowing the
+    # plain CausalLM name alone is sufficient — see archs/mistral_large5.py.
+    "MistralLarge5ForCausalLM":
+        "weightless_steer.archs.mistral_large5:SteeredMistralLarge5ForCausalLM",
 }
 
 

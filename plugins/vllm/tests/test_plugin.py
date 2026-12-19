@@ -84,7 +84,10 @@ class RegisterTests(unittest.TestCase):
              "weightless_steer.archs.inkling:SteeredInklingForCausalLM",
              "InklingForConditionalGeneration":
              "weightless_steer.archs.inkling:"
-             "SteeredInklingForConditionalGeneration"},
+             "SteeredInklingForConditionalGeneration",
+             "MistralLarge5ForCausalLM":
+             "weightless_steer.archs.mistral_large5:"
+             "SteeredMistralLarge5ForCausalLM"},
         )
 
     def test_registration_is_lazy_module_class_string(self):
