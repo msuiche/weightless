@@ -926,6 +926,7 @@ check("draft stack: absent when there is none", nm2 is None and st2 is None)
 # per-position math is wrong, every published damage number is wrong, and it
 # is wrong silently -- a KL off by a factor still looks like a KL.
 import kldiv as kd
+import apply_transformers as at
 import knee_search as ks
 import math as _math
 lp_x = torch.randn(3, 5, 17)
@@ -1113,6 +1114,12 @@ with tempfile.TemporaryDirectory() as t:
     except ValueError as e:
         check("kldiv: span excluding every vector layer raises",
               "excludes every layer" in str(e), str(e))
+    try:
+        at.attach_glp_steering(hooked, kgg, gate="auto", span=(1, 1))
+        check("apply: span refuses automatic gating", False, "it did not")
+    except ValueError as e:
+        check("apply: span refuses automatic gating",
+              "cannot be combined" in str(e), str(e))
 
 # --- bake: GGUF + base weights -> rank-1 PEFT LoRA --------------------------
 # Needs safetensors on top of torch; skip cleanly without it.
@@ -1324,7 +1331,6 @@ try:
 except ImportError:
     print("  [SKIP] apply_transformers section: transformers not installed")
 else:
-    import apply_transformers as at
     H, L = 64, 4
     cfg = transformers.LlamaConfig(hidden_size=H, intermediate_size=2 * H,
                                    num_hidden_layers=L, num_attention_heads=4,
