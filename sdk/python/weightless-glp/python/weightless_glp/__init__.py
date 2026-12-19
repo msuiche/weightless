@@ -11,6 +11,7 @@ by serving engines, without a Torch dependency.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,12 +45,21 @@ def _scalar_scale(scale: float) -> float:
         raise TypeError(
             f"scale must be a real scalar, got {type(scale).__name__}"
         )
+    if isinstance(scale, np.ndarray):
+        if scale.ndim != 0:
+            raise TypeError(
+                f"scale must be a real scalar, got {type(scale).__name__}"
+            )
+        scale = scale.item()
     try:
-        return float(scale)
+        value = float(scale)
     except (TypeError, ValueError) as exc:
         raise TypeError(
             f"scale must be a real scalar, got {type(scale).__name__}"
         ) from exc
+    if not math.isfinite(value):
+        raise GlpValidationError(f"scale must be finite, got {value!r}")
+    return value
 
 
 class GlpValidationError(GlpError, ValueError):

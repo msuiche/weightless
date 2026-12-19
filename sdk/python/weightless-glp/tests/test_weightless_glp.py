@@ -440,6 +440,10 @@ class ProjectionTests(unittest.TestCase):
                     glp.project(valid, layer)
         with self.assertRaises(TypeError):
             glp.project(valid, 1, scale="1.0")
+        for bad_scale in ([1.0], np.array([1.0])):
+            with self.subTest(bad_scale=bad_scale):
+                with self.assertRaises(TypeError):
+                    glp.project(valid, 1, scale=bad_scale)
 
     def test_project_fold_rejects_invalid_input(self) -> None:
         glp_fold = read_glp(v3_rank2_fixture())
@@ -467,6 +471,33 @@ class ProjectionTests(unittest.TestCase):
                     glp_fold.project_fold(valid, direction_idx)
         with self.assertRaises(TypeError):
             glp_fold.project_fold(valid, 1, scale=object())
+        for bad_scale in ([1.0], np.array([1.0])):
+            with self.subTest(bad_scale=bad_scale):
+                with self.assertRaises(TypeError):
+                    glp_fold.project_fold(valid, 1, scale=bad_scale)
+
+    def test_nonfinite_scale_is_rejected(self) -> None:
+        glp_residual = read_glp(v2_fixture())
+        glp_fold = read_glp(v3_rank2_fixture())
+        hidden = np.ones((2, WIDTH), dtype=np.float32)
+        stream = np.ones((2, 3, WIDTH), dtype=np.float32)
+        for scale in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            np.float32("nan"),
+            np.float64("inf"),
+            np.float64("-inf"),
+        ):
+            with self.subTest(scale=scale):
+                with self.assertRaises(GlpValidationError) as ctx:
+                    glp_residual.project(hidden, 1, scale=scale)
+                self.assertIn("finite", str(ctx.exception))
+                self.assertIsInstance(ctx.exception, ValueError)
+                with self.assertRaises(GlpValidationError) as ctx:
+                    glp_fold.project_fold(stream, 1, scale=scale)
+                self.assertIn("finite", str(ctx.exception))
+                self.assertIsInstance(ctx.exception, ValueError)
 
     def test_qwen_residual_hook_pattern(self) -> None:
         glp = read_glp(v3_fixture("residual_stream_post_layer"))
