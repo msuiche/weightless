@@ -1,3 +1,3 @@
 [workspace]
-members = ["sdk/rust/weightless-glp"]
+members = ["sdk/rust/weightless-glp", "sdk/python/weightless-glp"]
 resolver = "3"
