@@ -4,6 +4,16 @@ Date-based sections — the repo has no versioned releases yet; captain-vector
 carries its own version numbers. Newest first. Steering-effectiveness numbers
 live in `BENCHMARK.md`; this file tracks what shipped.
 
+## 2026-12-18
+
+### Rust GLP v1–v3 reader
+- **`weightless-glp` crate** (`weightless-glp-rs/`) — parse checked GLP v1–v3
+  vectors from Rust with typed GGUF v3 metadata, rank-k direction validation,
+  canonical content hashes, effective-alpha lookup, bounded orthogonality work,
+  and distinct start-fold and post-loop mapping. Malformed, truncated, non-finite,
+  non-unit, non-orthonormal,
+  and unsupported v4 inputs fail closed with `InvalidData`.
+
 ## 2026-12-15
 
 ### Spec v4: half-space clamping, stream convention & oblique projection (#38, @mrexodia)

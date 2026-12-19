@@ -322,6 +322,7 @@ smaller, approximated model; we do not serve it. The steering *contract* in
 |---|---|
 | `weightless.py` | single front-door CLI: `weightless.py` (wizard), `weightless.py dash`, `weightless.py test`, `weightless.py validate|inspect|audit f.gguf` — dispatches to the scripts below |
 | `setup.py` | full-chain setup wizard (TUI or prompts, stdlib-only): lane pick → env file → steering validation → ssh deploy → omp provider + tests, plus a diagnose chain (DNS → TCP → HTTP → remote docker/GPU status, optional boot) |
+| `weightless-glp-rs/` | Rust crate `weightless-glp` (Rust 1.88+): checked GLP v1–v3 reader with typed GGUF v3 metadata, canonical content hashes, effective-alpha lookup, and fold-site mapping; malformed or unsupported v4 inputs fail closed with `InvalidData` |
 | `lanes/anemll/` | **live**: compose / start script / `.env.dsv4.example` for the MiaAI 2x clone, plus rebuild notes |
 | `lanes/qwen/` | Qwen TP=1 lane: serve script + `.env.qwen.example`; `STEER_MODE=gguf\|lora`, both hardware-validated |
 | `lanes/qwen38fn/` | Qwen3.8-Flash-Next TP=2 lane: head+worker start script + `.env.qwen38fn.example`; `--no-enable-prefix-caching` and `VLLM_PLE_CPU_OFFLOAD=1` are mandatory there |
@@ -350,7 +351,7 @@ smaller, approximated model; we do not serve it. The steering *contract* in
 | `tests/smoke/` | endpoint smoke tests: endpoint / chat / tool-call / headless omp agent loop — `tests/smoke/README.md` |
 | `docs/VECTORS.md` | full catalog of published GLP vectors: layer ranges, calibrated alpha values, validation results, and serving status |
 | `docs/spec/GLP.md` | the GLP format spec: the `glp.mode` contract, layer-id mapping, why an additive reader must refuse the file |
-| `CHANGELOG.md` | date-based ship log (no versioned releases yet); steering numbers live in BENCHMARK.md |
+| `CHANGELOG.md` | date-based ship log; steering numbers live in BENCHMARK.md |
 | `BENCHMARK.md` | steering effectiveness (all GLP vectors, all suites, with domain coverage) + the serving run log |
 
 Real `.env` files are gitignored — only `*.example` templates are tracked.
