@@ -7,12 +7,14 @@ live in `BENCHMARK.md`; this file tracks what shipped.
 ## 2026-12-18
 
 ### Rust GLP v1–v3 reader
-- **`weightless-glp` crate** (`weightless-glp-rs/`) — parse checked GLP v1–v3
+- **`weightless-glp` crate** (`sdk/rust/weightless-glp/`) — parse checked GLP v1–v3
   vectors from Rust with typed GGUF v3 metadata, rank-k direction validation,
   canonical content hashes, effective-alpha lookup, bounded orthogonality work,
   and distinct start-fold and post-loop mapping. Malformed, truncated, non-finite,
   non-unit, non-orthonormal,
   and unsupported v4 inputs fail closed with `InvalidData`.
+- **SDK layout** — Rust SDK crates live under `sdk/rust/`; the repository-root
+  Cargo workspace exposes `weightless-glp` to Git and local path dependencies.
 
 ## 2026-12-15
 
