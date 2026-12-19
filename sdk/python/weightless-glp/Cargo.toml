@@ -1,0 +1,23 @@
+[package]
+name = "weightless-glp-python"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Python bindings for the weightless-glp checked GLP v1-v3 reader"
+repository = "https://github.com/msuiche/weightless"
+publish = false
+
+[lib]
+name = "_weightless_glp"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+weightless-glp = { path = "../../rust/weightless-glp" }
+pyo3 = { version = "0.28.3", features = ["abi3-py310"] }
+
+[features]
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]

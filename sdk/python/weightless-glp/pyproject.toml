@@ -1,0 +1,20 @@
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "weightless-glp"
+version = "0.1.0"
+description = "Checked GLP v1-v3 reader and fold-site mapping, backed by the Rust weightless-glp crate"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+]
+dependencies = ["numpy>=1.24"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "weightless_glp._weightless_glp"

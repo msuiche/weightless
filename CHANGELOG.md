@@ -15,6 +15,13 @@ live in `BENCHMARK.md`; this file tracks what shipped.
   and unsupported v4 inputs fail closed with `InvalidData`.
 - **SDK layout** — Rust SDK crates live under `sdk/rust/`; the repository-root
   Cargo workspace exposes `weightless-glp` to Git and local path dependencies.
+- **Python SDK** — `weightless-glp` distribution at `sdk/python/weightless-glp/`
+  (import `weightless_glp`) built with PyO3/maturin over the Rust crate:
+  `read_glp` returns a NumPy-based `GlpFile` (validated `float32` direction
+  arrays of shape `(rank, width)`, rank/hook metadata, `alpha_for`,
+  `validate_for_model`), and `fold_site_for_direction` returns `StartFold`
+  or `PostLoop`; invalid or v4 input raises `GlpValidationError`. The
+  repository-root Cargo workspace includes the Python extension crate.
 
 ## 2026-12-15
 
