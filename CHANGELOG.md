@@ -16,6 +16,12 @@ live in `BENCHMARK.md`; this file tracks what shipped.
 - **SDK layout** — Rust SDK crates live under `sdk/rust/`; the repository-root
   Cargo workspace exposes `weightless-glp` to Git and local path dependencies.
 
+### Fixed
+- **captain-vector knee search** — `--search-span` now measures refusal rate
+  and KL divergence on the same layer span, so the Pareto front and recommended
+  knee no longer mix span-limited delivery with full-span quality costs (#34,
+  @artuskg).
+
 ## 2026-12-15
 
 ### Spec v4: half-space clamping, stream convention & oblique projection (#38, @mrexodia)

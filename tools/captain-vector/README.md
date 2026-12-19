@@ -142,6 +142,13 @@ width that isn't the model's hidden size, and layer ids past the model's
 depth. Needs `torch` only — transformers itself is not imported. A runnable
 end-to-end generate-with/without demo is `examples/apply_hf.py`.
 
+`attach_glp_steering(model, gguf_path, alpha=None, gate=None, span=None)`
+accepts an inclusive `(lo, hi)` layer span to steer only the listed layers
+inside that range; a span that excludes every layer in the file is refused.
+The span cannot be combined with an automatic or custom gate (`gate="auto"`
+or a `GLPGate`) because gates need the unfiltered vector for their probe
+layers; `gate=None`, `"on"`, and `"off"` work with a span.
+
 ## Calibration: winsorize, interpolate, KL damage, the knee
 
 Four calibration additions, borrowed from p-e-w/heretic (AGPL-3.0) —
@@ -168,13 +175,18 @@ repository:
   stock model writes the reference continuations; both arms then
   teacher-force prompt+continuation through the same `_attach` hook path
   `glp.py` uses, and KL is averaged over the continuation positions. The
-  number to publish next to a delivery tally. Idea credit: heretic's
-  co-minimization of refusals and KL divergence from the original model.
+  number to publish next to a delivery tally. `span=(lo, hi)` restricts the
+  steered arm to the same inclusive layer range used to measure delivery.
+  Idea credit: heretic's co-minimization of refusals and KL divergence from
+  the original model.
 - `knee_search.py` replaces the hand-run alpha ladder with a multi-objective
   Optuna TPE search: refusal rate on a harmful set and KL on harmless
   prompts, both minimized, over alpha (0.25–3.0 by default) and optionally a
-  shipped-layer span (`--search-span LO-HI`). Refusals are classified on
-  short generations (default 100 tokens — a refusal appears early) with a
+  shipped-layer span (`--search-span LO-HI`). With a span, refusal rate and
+  KL are both measured on that same inclusive span through
+  `attach_glp_steering`, so the Pareto front and recommended knee never mix
+  span-limited delivery with full-span quality costs. Refusals are classified
+  on short generations (default 100 tokens — a refusal appears early) with a
   classifier written fresh for this file. The output is the trial table, the
   Pareto front, and a recommended knee: among trials within a small delivery
   tolerance of the best refusal rate, the lowest KL wins, ties to the lower

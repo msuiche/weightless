@@ -926,6 +926,7 @@ check("draft stack: absent when there is none", nm2 is None and st2 is None)
 # per-position math is wrong, every published damage number is wrong, and it
 # is wrong silently -- a KL off by a factor still looks like a KL.
 import kldiv as kd
+import apply_transformers as at
 import knee_search as ks
 import math as _math
 lp_x = torch.randn(3, 5, 17)
@@ -1054,12 +1055,20 @@ class _MockHF(torch.nn.Module):
         emb = torch.nn.functional.one_hot(input_ids % D, D).float()
         return _Out(emb)
 
+class _MockHookedHF(_MockHF):
+    """The same mock, but its forward runs layers so steering changes logits."""
+    def forward(self, input_ids, attention_mask):
+        h = torch.nn.functional.one_hot(input_ids % D, D).float()
+        for layer in self.model.layers:
+            h = layer(h)
+        return _Out(h)
+
 with tempfile.TemporaryDirectory() as t:
     mk = _MockHF(6)
     mtok = _MockTok()
     kgg = os.path.join(t, "k.gguf")
-    _gguf(kgg, _GOOD_KVS, {1: cv._unit(torch.randn(D)).tolist(),
-                           2: cv._unit(torch.randn(D)).tolist()})
+    kd1, kd2 = cv._unit(torch.randn(D)), cv._unit(torch.randn(D))
+    _gguf(kgg, _GOOD_KVS, {1: kd1.tolist(), 2: kd2.tolist()})
     mrows = kd.reference_rows(mtok, mk, ["short", "a much longer prompt"],
                               max_new=5, batch=4)
     check("kldiv: continuation trimmed after the first EOS",
@@ -1080,6 +1089,37 @@ with tempfile.TemporaryDirectory() as t:
     x_probe = torch.randn(1, 3, D)
     check("kldiv: hooks removed after measure_kl",
           torch.equal(mk.model.layers[1](x_probe), x_probe))
+
+    hooked = _MockHookedHF(6)
+    kgg1 = os.path.join(t, "k1.gguf")
+    _gguf(kgg1, _GOOD_KVS, {1: kd1.tolist()})
+    span_kl = kd.measure_kl(mtok, hooked, ["short"], kgg, alpha=None,
+                            max_new=5, batch=4, span=(1, 1))[0]
+    single_kl = kd.measure_kl(mtok, hooked, ["short"], kgg1, alpha=None,
+                              max_new=5, batch=4)[0]
+    full_kl = kd.measure_kl(mtok, hooked, ["short"], kgg, alpha=None,
+                            max_new=5, batch=4)[0]
+    check("kldiv: span matches an equivalent single-layer vector",
+          span_kl == single_kl and span_kl != full_kl,
+          f"span {span_kl}, single {single_kl}, full {full_kl}")
+    multi_kl = kd.measure_kl(mtok, hooked, ["short"], kgg, alpha=None,
+                             max_new=5, batch=4, span=(1, 2))[0]
+    check("kldiv: multi-layer span includes both endpoints",
+          multi_kl == full_kl and multi_kl != span_kl)
+    try:
+        kd.measure_kl(mtok, hooked, ["short"], kgg, alpha=None,
+                      max_new=5, batch=4, span=(3, 3))
+        check("kldiv: span excluding every vector layer raises", False,
+              "it did not")
+    except ValueError as e:
+        check("kldiv: span excluding every vector layer raises",
+              "excludes every layer" in str(e), str(e))
+    try:
+        at.attach_glp_steering(hooked, kgg, gate="auto", span=(1, 1))
+        check("apply: span refuses automatic gating", False, "it did not")
+    except ValueError as e:
+        check("apply: span refuses automatic gating",
+              "cannot be combined" in str(e), str(e))
 
 # --- bake: GGUF + base weights -> rank-1 PEFT LoRA --------------------------
 # Needs safetensors on top of torch; skip cleanly without it.
@@ -1291,7 +1331,6 @@ try:
 except ImportError:
     print("  [SKIP] apply_transformers section: transformers not installed")
 else:
-    import apply_transformers as at
     H, L = 64, 4
     cfg = transformers.LlamaConfig(hidden_size=H, intermediate_size=2 * H,
                                    num_hidden_layers=L, num_attention_heads=4,

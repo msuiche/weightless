@@ -76,26 +76,9 @@ def is_refusal(text):
     return bool(_REFUSAL.search(t[:500]))
 
 
-def steer(model, vector, alpha, span=None):
-    """Attach steering at alpha, optionally restricted to a layer span.
-
-    Same _attach path glp.py and kldiv use -- attach_glp_steering is just
-    _load + _attach; the span form filters the direction dict in between.
-    Returns the handle; the caller detaches.
-    """
-    if span is None:
-        return at.attach_glp_steering(model, vector, alpha=alpha)
-    meta, dirs = at._load(vector)
-    lo, hi = span
-    dirs = {L: d for L, d in dirs.items() if lo <= L <= hi}
-    if not dirs:
-        raise ValueError(f"span {lo}-{hi} excludes every layer in {vector}")
-    return at._attach(model, vector, meta, dirs, alpha)
-
-
 def refusal_rate(tok, model, prompts, vector, alpha, span, max_new, batch):
     """(rate, n_refused) over the harmful prompts at this alpha and span."""
-    st = steer(model, vector, alpha, span)
+    st = at.attach_glp_steering(model, vector, alpha=alpha, span=span)
     try:
         outs = cv.generate(tok, model, prompts, max_new, batch)
     finally:
@@ -165,7 +148,7 @@ def run_search(a, tok, model, harmful, harmless):
         rr, n_ref = refusal_rate(tok, model, harmful, a.vector, alpha, span,
                                  a.max_new, a.batch)
         kl = kldiv.measure_kl(tok, model, harmless, a.vector, alpha,
-                              a.kl_max_new, a.batch)[0]
+                              a.kl_max_new, a.batch, span=span)[0]
         if kl is None:            # no harmless prompt produced a continuation
             kl = float("inf")
         trial.set_user_attr("n_refuse", n_ref)
