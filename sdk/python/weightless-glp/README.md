@@ -44,6 +44,16 @@ returns a `GlpFile`:
   the layer or direction index is absent
 - `validate_for_model(model_width, total_layers)`: raises
   `GlpValidationError` on direction-width or layer-depth mismatch
+- `project(hidden, layer, *, scale=1.0)`: rank-k effective-alpha projection
+  on any floating array with shape `(..., width)`; preserves dtype and input
+- `project_fold(stream, direction_idx, *, scale=1.0)`: v3
+  `hc_fold_pre_engram` projection on a floating `[M, C, width]` stream —
+  projects the mean over the `C` copies and broadcasts the same rank-k delta
+  to every copy; preserves dtype and input
+
+Both projection methods require floating input and keep `scale=0` a
+bit-identical no-op, including signed zeros and NaN payloads. `project_fold`
+requires a `glp.spec_version = 3` file with `hook_point = "hc_fold_pre_engram"`.
 
 `fold_site_for_direction(direction_idx, total_layers)` returns
 `StartFold(layer)` for layers below the final layer or `PostLoop()` for the
@@ -56,43 +66,87 @@ metadata keys and probe tensors are rejected. Metadata arrays are exposed as
 `MetaArray(elem_type, length)`, matching the Rust reader's structurally
 validated and skipped arrays.
 
-## Minimal engine integration
+## Qwen residual hook
 
-A NumPy serving engine can install one projective hook on the fold site
-returned for each steered layer. No Torch dependency is required.
+A `residual_stream_post_layer` file steers the accumulated residual after
+each decoder layer. `direction.N` applies at layer `N` with no offset.
+`hidden` may have any leading dimensions (`[T, H]`, `[B, T, H]`, ...).
+
+```python
+import numpy as np
+from weightless_glp import read_glp
+
+glp = read_glp("qwen3.8-27b-GLP-49-L10-58-a1.0.gguf")
+glp.validate_for_model(model_width, total_layers)
+alpha_override = 1.0  # multiply the file's effective alpha; 0.0 is a bit-exact no-op
+
+
+def steer_residual(hidden: np.ndarray, layer: int) -> np.ndarray:
+    if layer not in glp.directions:
+        return hidden
+    # Call after the decoder layer's residual add, with hidden shape [..., H].
+    return glp.project(hidden, layer, scale=alpha_override)
+
+
+# Install on each decoder layer's output residual for layers in glp.directions.
+```
+
+## DeepSeek v3 fold and companion writer
+
+A `glp.spec_version = 3`, `hc_fold_pre_engram` file steers the hyper-connection
+fold. The stream is `[M, C, H]`; `project_fold` projects the mean over the `C`
+copies and subtracts the same delta from every copy, leaving inter-copy
+differences untouched. `direction.N` steers the fold consuming layer `N`'s
+FFN write (`StartFold(N+1)` below the final layer, `PostLoop` for the final
+layer). The companion attention writer is part of the site: the attention
+write (`o_proj` / `wo_b`, shape `[M, H]`) is projected with the same stack and
+alpha; the decoder layer at 0-based position `k` uses direction `k + 1`
+(`direction.N` projects the writer of layer `N - 1`).
 
 ```python
 import numpy as np
 from weightless_glp import PostLoop, StartFold, fold_site_for_direction, read_glp
 
-glp = read_glp("vector.gguf")
+glp = read_glp("deepseek-v41-flash-1017-GLP-27-L11-37-a3.5.gguf")
 glp.validate_for_model(model_width, total_layers)
+alpha_override = 1.0  # 0.0 is a bit-exact no-op for fold and writer
 
 
-def project(hidden: np.ndarray, layer: int) -> np.ndarray:
-    """Apply one layer's validated projective directions to hidden states."""
-    basis = glp.directions[layer]  # (rank, width), float32
-    out = hidden
-    for j, direction in enumerate(basis):
-        alpha = glp.alpha_for(layer, j)
-        if alpha is not None and alpha != 0.0:
-            out = out - alpha * (out @ direction)[..., np.newaxis] * direction
-    return out
+def steer_fold(stream: np.ndarray, direction_idx: int) -> np.ndarray:
+    # stream: [M, C, H] hyper-connection copies at the fold.
+    return glp.project_fold(stream, direction_idx, scale=alpha_override)
 
 
-for layer in glp.directions:
-    site = fold_site_for_direction(layer, total_layers)
+def steer_companion_writer(attn_out: np.ndarray, layer: int) -> np.ndarray:
+    # attn_out: [M, H] attention write before it enters the fold.
+    direction_idx = layer + 1  # 0-based layer k uses direction k + 1
+    if direction_idx not in glp.directions:
+        return attn_out
+    return glp.project(attn_out, direction_idx, scale=alpha_override)
+
+
+for direction_idx in glp.directions:
+    site = fold_site_for_direction(direction_idx, total_layers)
     if isinstance(site, StartFold):
-        # Runs at the start-fold of `site.layer`, consuming layer N's FFN write.
-        register_hook(("start_fold", site.layer), lambda hidden, layer=layer: project(hidden, layer))
+        # Fold runs at the start of layer `site.layer`, consuming layer N's FFN write.
+        install_fold_hook(
+            site.layer, lambda stream, idx=direction_idx: steer_fold(stream, idx)
+        )
     elif isinstance(site, PostLoop):
-        # Runs after the decoder loop, consuming the final layer's FFN write.
-        register_hook(("post_loop", None), lambda hidden, layer=layer: project(hidden, layer))
+        # Final fold runs after the decoder loop.
+        install_post_loop_hook(
+            lambda stream, idx=direction_idx: steer_fold(stream, idx)
+        )
+    writer_layer = direction_idx - 1
+    if 0 <= writer_layer < total_layers:
+        install_attn_writer_hook(
+            writer_layer,
+            lambda attn_out, layer=writer_layer: steer_companion_writer(attn_out, layer),
+        )
 ```
 
-Use `glp.hook_point` (`"residual_stream_post_layer"` or
-`"hc_fold_pre_engram"`) to select the engine's compatible hook path before
-registering the fold hooks.
+Use `glp.hook_point` to select the compatible engine path before installing
+hooks; fold-site files require both the fold hook and its companion writer.
 
 ## Tests
 

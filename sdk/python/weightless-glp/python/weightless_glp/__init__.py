@@ -39,6 +39,19 @@ class GlpError(Exception):
     """Base class for errors raised by this package."""
 
 
+def _scalar_scale(scale: float) -> float:
+    if isinstance(scale, (str, bytes, bytearray)):
+        raise TypeError(
+            f"scale must be a real scalar, got {type(scale).__name__}"
+        )
+    try:
+        return float(scale)
+    except (TypeError, ValueError) as exc:
+        raise TypeError(
+            f"scale must be a real scalar, got {type(scale).__name__}"
+        ) from exc
+
+
 class GlpValidationError(GlpError, ValueError):
     """Raised when a GLP file or a validation check fails."""
 
@@ -179,6 +192,140 @@ class GlpFile:
             self._native.validate_for_model(model_width, total_layers)
         except _native.GlpError as exc:
             raise GlpValidationError(str(exc)) from None
+
+    def _layer_basis(self, layer: int, *, name: str = "layer") -> tuple[int, np.ndarray]:
+        if isinstance(layer, bool) or not isinstance(layer, (int, np.integer)):
+            raise GlpValidationError(
+                f"{name} must be an integer, got {type(layer).__name__}"
+            )
+        key = int(layer)
+        try:
+            basis = self.directions[key]
+        except KeyError:
+            raise GlpValidationError(f"no direction.{key} in this GLP file") from None
+        return key, basis
+
+    def _factors(self, layer: int, basis: np.ndarray, scale: float) -> list[float]:
+        factors = []
+        for j in range(basis.shape[0]):
+            alpha = self.alpha_for(layer, j)
+            factors.append(0.0 if alpha is None else scale * alpha)
+        return factors
+
+    def _floating_array(self, values: np.ndarray, name: str) -> np.ndarray:
+        array = np.asarray(values)
+        if not np.issubdtype(array.dtype, np.floating):
+            raise GlpValidationError(
+                f"{name} must have a floating dtype, got {array.dtype}"
+            )
+        return array
+
+    def project(self, hidden: np.ndarray, layer: int, *, scale: float = 1.0) -> np.ndarray:
+        """Apply the rank-k effective-alpha projection for ``layer``.
+
+        ``hidden`` is a floating array with any leading dimensions and last
+        dimension ``width``, for example ``[T, H]`` or ``[B, T, H]``::
+
+            h <- h - sum_j (scale * alpha_layer_j) (h . d_j) d_j
+
+        The dtype of ``hidden`` is preserved and the input is not modified.
+        ``scale=0`` returns a bit-identical copy, including signed zeros and
+        NaN payloads.
+
+        Raises:
+            GlpValidationError: If ``hidden`` is not floating or its last
+                dimension does not match ``width``, or ``layer`` has no
+                directions in this file.
+        """
+        array = self._floating_array(hidden, "hidden")
+        if array.ndim < 1:
+            raise GlpValidationError(
+                f"hidden must have at least one dimension, got shape {array.shape}"
+            )
+        if array.shape[-1] != self.width:
+            raise GlpValidationError(
+                f"hidden last dimension {array.shape[-1]} does not match "
+                f"direction width {self.width}"
+            )
+        key, basis = self._layer_basis(layer)
+        scale_value = _scalar_scale(scale)
+        if scale_value == 0.0:
+            return array.copy()
+        factors = self._factors(key, basis, scale_value)
+        if not any(factor != 0.0 for factor in factors):
+            return array.copy()
+        work_dtype = np.result_type(array.dtype, np.float32)
+        out = array.astype(work_dtype, copy=True)
+        basis_work = basis.astype(work_dtype, copy=False)
+        for j, factor in enumerate(factors):
+            if factor == 0.0:
+                continue
+            direction = basis_work[j]
+            projection = np.asarray(out @ direction)
+            out = out - factor * projection[..., np.newaxis] * direction
+        return out.astype(array.dtype, copy=False)
+
+    def project_fold(
+        self, stream: np.ndarray, direction_idx: int, *, scale: float = 1.0
+    ) -> np.ndarray:
+        """Apply the v3 ``hc_fold_pre_engram`` mean-over-copies projection.
+
+        ``stream`` is a floating ``[M, C, width]`` array of ``C``
+        hyper-connection copies. The projection is computed on the mean over
+        the copies and its rank-k effective-alpha delta is subtracted from
+        every copy::
+
+            h <- mean_c(stream)                                     [M, H]
+            stream_c <- stream_c - sum_j (scale * alpha_layer_j) (h . d_j) d_j
+
+        The dtype of ``stream`` is preserved and the input is not modified.
+        ``scale=0`` returns a bit-identical copy, including signed zeros and
+        NaN payloads.
+
+        Raises:
+            GlpValidationError: If this file is not a v3
+                ``hc_fold_pre_engram`` file, ``stream`` is not a floating
+                ``[M, C, width]`` array with ``C > 0``, or ``direction_idx``
+                has no directions in this file.
+        """
+        if self.spec_version < 3 or self.hook_point != "hc_fold_pre_engram":
+            raise GlpValidationError(
+                "project_fold requires a glp.spec_version=3 hc_fold_pre_engram file; "
+                f"this file has spec_version={self.spec_version}, "
+                f"hook_point={self.hook_point!r}"
+            )
+        array = self._floating_array(stream, "stream")
+        if array.ndim != 3:
+            raise GlpValidationError(
+                f"stream must have shape (M, C, width), got shape {array.shape}"
+            )
+        _, copies, width = array.shape
+        if width != self.width:
+            raise GlpValidationError(
+                f"stream last dimension {width} does not match direction width {self.width}"
+            )
+        if copies == 0:
+            raise GlpValidationError("stream copy dimension C must be nonzero")
+        key, basis = self._layer_basis(direction_idx, name="direction_idx")
+        scale_value = _scalar_scale(scale)
+        if scale_value == 0.0:
+            return array.copy()
+        factors = self._factors(key, basis, scale_value)
+        if not any(factor != 0.0 for factor in factors):
+            return array.copy()
+        work_dtype = np.result_type(array.dtype, np.float32)
+        work = array.astype(work_dtype, copy=False)
+        mean = np.mean(work, axis=1, dtype=work_dtype)
+        basis_work = basis.astype(work_dtype, copy=False)
+        delta = np.zeros_like(mean)
+        for j, factor in enumerate(factors):
+            if factor == 0.0:
+                continue
+            direction = basis_work[j]
+            projection = np.asarray(mean @ direction)
+            delta += factor * projection[..., np.newaxis] * direction
+        out = work - delta[:, np.newaxis, :]
+        return out.astype(array.dtype, copy=False)
 
     def __repr__(self) -> str:
         return (
