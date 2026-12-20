@@ -21,12 +21,12 @@ through that module's own `__dict__` exactly as production does — and the
 adapter's `_wr.wide_reads = _patched_wide_reads` line patches that same
 dict entry.
 
-The `store_normed=False` force-open path (the FFN-write-site fix this
-adapter exists to apply) is covered by `test_force_open_quantized_read`,
-which checks a read declared `store_normed=False, linear=<sentinel>` comes
-back with `linear=None` passed through to the underlying `wide_reads`
-call — the one thing that makes the quantized path return a plain,
-steerable tensor instead of a QuantizedActivation.
+Quantized-read coverage checks both store_normed settings, verifies every
+linear is opened before steering, and asserts that both returned values
+reference the same projected tensor. Additional contracts cover eager
+single projection, previous-layer reads, final-read steering, alpha-zero
+and unselected-layer no-ops, compile-wrapper rebinding, and isolation of a
+stock model created after a steered model.
 
 No pinned public release tag exists for this model's vLLM fork (it ships
 as a day-0 fork-specific tree, not an upstream vLLM PR — see the adapter's
@@ -199,6 +199,8 @@ def _import_adapter():
             self.num_residual_streams = NUM_RESIDUALS
             self.residual_in_fp32 = False
             self.sp_residual = None
+            self.do_not_compile = True
+            self.return_block_input = True
             self.layers = nn.ModuleList(
                 wr_mod.WideResidualConnection(NUM_RESIDUALS)
                 for _ in range(NUM_LAYERS)
@@ -210,8 +212,18 @@ def _import_adapter():
         def embed_input_ids(self, input_ids):
             raise AssertionError("tests pass inputs_embeds")
 
-        def forward(self, *a, **k):
-            raise AssertionError("stock forward must not run after the swap")
+        def forward(self, input_ids, positions, intermediate_tensors=None,
+                    inputs_embeds=None):
+            assert inputs_embeds is not None
+            residual_streams = inputs_embeds.repeat(1, NUM_RESIDUALS)
+            block_input = None
+            for layer in self.layers:
+                residual_streams, block_input = layer(
+                    positions, residual_streams, block_input)
+            if self.return_block_input:
+                return block_input[0][0]
+            return self.wide_residual_readout.read_normed(
+                residual_streams, self.norm)
 
     class FakeDecoderLayer(nn.Module):
         """Stands in for MistralLarge5DecoderLayer: one write_and_read call
@@ -234,6 +246,7 @@ def _import_adapter():
             return streams, results
 
     model_mod.MistralLarge5Model = FakeMistralLarge5Model
+    model_mod.MistralLarge5DecoderLayer = FakeDecoderLayer
 
     class FakeMistralLarge5ForCausalLM(nn.Module):
         def __init__(self, *, vllm_config, prefix=""):
@@ -252,9 +265,8 @@ def _import_adapter():
 
     sys.modules.pop("weightless_steer.archs.mistral_large5", None)
     adapter = importlib.import_module("weightless_steer.archs.mistral_large5")
-    # Rebuild layers using the REAL FakeDecoderLayer wrapper now that the
-    # adapter's class exists, wiring each layer's own write and the shared
-    # readout/norm the adapter's forward loop expects at self.layers[idx].
+    # The fake decoder mirrors the real decoder's layer_idx and write_and_read
+    # contract; the adapter patches it before any model is constructed.
     return adapter, wr_mod, model_mod, FakeDecoderLayer
 
 
@@ -356,16 +368,10 @@ class SteeredForwardTests(unittest.TestCase):
                                   alpha=2.0)
         torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4)
 
-    def test_force_open_quantized_read(self):
-        """The fix this adapter exists for: a store_normed=False read with
-        a non-None `linear` must come back as `linear=None,
-        store_normed=True` to the underlying wide_reads call when armed."""
+    def test_every_quantized_consumer_is_opened_and_projected_once(self):
         self.write_vector([1], alpha="1.0")
         os.environ["WEIGHTLESS_STEER_PATH"] = self.path
-        vllm_config = _vllm_config()
-        causal_lm, model = self._build_model(vllm_config)
-
-        sentinel_linear = object()
+        _, model = self._build_model(_vllm_config())
         captured = {}
         real_wide_reads = self.adapter._orig_wide_reads
 
@@ -374,61 +380,141 @@ class SteeredForwardTests(unittest.TestCase):
             return real_wide_reads(streams, reads, write,
                                    reduce_update=reduce_update)
 
-        # `_patched_wide_reads` calls `_orig_wide_reads` -- a direct
-        # reference captured at adapter-import time, NOT a dynamic lookup
-        # through `self.wr_mod.wide_reads` -- so the spy must replace the
-        # ADAPTER's own module-level name, not the fake module's.
-        with mock.patch.object(self.adapter, "_orig_wide_reads",
-                               side_effect=spy):
+        reads = tuple(
+            self.wr_mod.WideRead(
+                model.wide_residual_readout, model.norm,
+                linear=object(), store_normed=store)
+            for store in (True, False))
+        with self.adapter._steering_context(model._steer_core, 2):
+            with mock.patch.object(self.adapter, "_orig_wide_reads",
+                                   side_effect=spy):
+                with mock.patch.object(model._steer_core, "apply",
+                                       wraps=model._steer_core.apply) as apply:
+                    _, results = self.adapter._patched_wide_reads(
+                        torch.randn(1, HIDDEN * NUM_RESIDUALS), reads)
+        # write=None means this read consumes layer 1, not current layer 2.
+        self.assertEqual(apply.call_count, 2)
+        self.assertEqual([call.args[0] for call in apply.call_args_list], [1, 1])
+        for seen in captured["reads"]:
+            self.assertIsNone(seen.linear)
+            self.assertTrue(seen.store_normed)
+        for normed, data in results:
+            self.assertIs(normed, data)
+
+    def test_disabled_and_alpha_zero_keep_original_reads(self):
+        for alpha in (None, "0.0"):
+            if alpha is not None:
+                self.write_vector([1], alpha=alpha)
+                os.environ["WEIGHTLESS_STEER_PATH"] = self.path
+            _, model = self._build_model(_vllm_config())
             read = self.wr_mod.WideRead(
                 model.wide_residual_readout, model.norm,
-                linear=sentinel_linear, store_normed=False)
-            self.adapter._patched_wide_reads(
-                torch.randn(1, HIDDEN * NUM_RESIDUALS), (read,))
+                linear=object(), store_normed=False)
+            captured = {}
+            original = self.adapter._orig_wide_reads
 
-        (seen,) = captured["reads"]
-        self.assertIsNone(seen.linear)
-        self.assertTrue(seen.store_normed)
+            def spy(streams, reads, write=None, *, reduce_update=False):
+                captured["reads"] = reads
+                return original(streams, reads, write,
+                                reduce_update=reduce_update)
 
-    def test_disabled_core_is_noop_even_when_forced_open(self):
-        """Before any Steered* model has ever been constructed in this
-        process, `_ACTIVE_CORE` is still its class-body default (None) --
-        the real early-return branch in `_patched_wide_reads`, distinct
-        from "a model was built but WEIGHTLESS_STEER_PATH was unset" (that
-        case still registers a disabled-but-present core via `_install`,
-        so the force-open rewrite DOES run there, just numerically no-ops
-        the steering itself -- `test_unarmed_matches_hand_computed_unsteered`
-        above covers that path end to end). This test is the one case
-        where the force-open rewrite must never run at all: no core
-        object exists yet, matching production when
-        WEIGHTLESS_STEER_PATH is unset and plugin.py never even imports
-        this module (see plugin.py's `register()`)."""
-        self.assertIsNone(self.adapter._ACTIVE_CORE)
-        readout = self.wr_mod.WideResidualReadout(NUM_RESIDUALS)
-        norm = FakeNorm()
-        sentinel_linear = object()
+            with self.adapter._steering_context(model._steer_core, 2):
+                with mock.patch.object(self.adapter, "_orig_wide_reads",
+                                       side_effect=spy):
+                    self.adapter._patched_wide_reads(
+                        torch.randn(1, HIDDEN * NUM_RESIDUALS), (read,))
+            self.assertIs(captured["reads"][0], read)
+
+    def test_unselected_layer_keeps_original_reads(self):
+        self.write_vector([2], alpha="1.0")
+        os.environ["WEIGHTLESS_STEER_PATH"] = self.path
+        _, model = self._build_model(_vllm_config())
         read = self.wr_mod.WideRead(
-            readout, norm, linear=sentinel_linear, store_normed=False)
-        # Eager fake ignores linear/store_normed entirely, so this only
-        # proves the unarmed branch returns the UNMODIFIED read tuple
-        # object identity-wise, matching "off is stock, zero detour".
-        streams = torch.randn(1, HIDDEN * NUM_RESIDUALS)
-        # _ACTIVE_CORE is only set by a real __init__ -- this test calls
-        # the patched function directly without building a model, so it is
-        # still None here, exercising the unarmed early-return branch.
-        self.assertIsNone(self.adapter._ACTIVE_CORE)
-        new_streams, results = self.adapter._patched_wide_reads(
-            streams, (read,))
-        expected_streams, expected_results = self.adapter._orig_wide_reads(
-            streams, (read,))
-        torch.testing.assert_close(new_streams, expected_streams)
-        self.assertEqual(len(results), 1)
-        # read.linear/store_normed reached the real function completely
-        # unmodified -- no force-open rewrite happened.
-        normed, data = results[0]
-        exp_normed, exp_data = expected_results[0]
-        torch.testing.assert_close(normed, exp_normed)
-        torch.testing.assert_close(data, exp_data)
+            model.wide_residual_readout, model.norm,
+            linear=object(), store_normed=False)
+        captured = {}
+        original = self.adapter._orig_wide_reads
+
+        def spy(streams, reads, write=None, *, reduce_update=False):
+            captured["reads"] = reads
+            return original(streams, reads, write,
+                            reduce_update=reduce_update)
+
+        with self.adapter._steering_context(model._steer_core, 2):
+            with mock.patch.object(self.adapter, "_orig_wide_reads",
+                                   side_effect=spy):
+                with mock.patch.object(model._steer_core, "apply",
+                                       wraps=model._steer_core.apply) as apply:
+                    self.adapter._patched_wide_reads(
+                        torch.randn(1, HIDDEN * NUM_RESIDUALS), (read,))
+        self.assertIs(captured["reads"][0], read)
+        apply.assert_not_called()
+
+    def test_final_readout_uses_last_layer(self):
+        layers = [NUM_LAYERS - 1]
+        self.write_vector(layers, alpha="2.0")
+        os.environ["WEIGHTLESS_STEER_PATH"] = self.path
+        _, model = self._build_model(_vllm_config())
+        model.return_block_input = False
+        embed = torch.randn(1, HIDDEN)
+        out = model(input_ids=None, positions=torch.zeros(1, dtype=torch.long),
+                    inputs_embeds=embed)
+        expected = manual_forward(embed, dirs=self.file_dirs(layers), alpha=2.0)
+        torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4)
+        self.assertIsNone(self.adapter._ACTIVE_CORE.get())
+
+    def test_stock_model_after_steered_model_is_unaffected(self):
+        self.write_vector([1, 2], alpha="2.0")
+        os.environ["WEIGHTLESS_STEER_PATH"] = self.path
+        _, steered = self._build_model(_vllm_config())
+        embed = torch.randn(1, HIDDEN)
+        steered(input_ids=None, positions=torch.zeros(1, dtype=torch.long),
+                inputs_embeds=embed)
+        self.assertIsNone(self.adapter._ACTIVE_CORE.get())
+
+        stock = self.model_mod.MistralLarge5Model(
+            vllm_config=_vllm_config())
+        stock.layers = nn.ModuleList(
+            self.FakeDecoderLayer(
+                self.wr_mod.WideResidualConnection(NUM_RESIDUALS),
+                WRITES[i], i, stock.norm, stock.wide_residual_readout)
+            for i in range(NUM_LAYERS))
+        out = stock(input_ids=None, positions=torch.zeros(1, dtype=torch.long),
+                    inputs_embeds=embed)
+        expected = manual_forward(embed, dirs={}, alpha=0.0)
+        torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
+
+    def test_model_module_direct_read_is_patched(self):
+        self.assertIs(self.model_mod.wide_reads,
+                      self.adapter._patched_wide_reads)
+        self.assertIs(self.wr_mod.wide_reads,
+                      self.adapter._patched_wide_reads)
+
+    def test_compile_wrapper_is_rebound_to_steered_forward(self):
+        wrapper_mod = types.ModuleType("vllm.compilation.wrapper")
+        calls = []
+
+        class FakeWrapper:
+            @staticmethod
+            def cleanup(owner):
+                calls.append(("cleanup", owner))
+
+            def __init__(self, compile_prefix="", is_encoder=False):
+                calls.append(("init", self, compile_prefix, is_encoder,
+                              self.forward.__func__))
+
+        wrapper_mod.TorchCompileWithNoGuardsWrapper = FakeWrapper
+        _, model = self._build_model(_vllm_config())
+        model.do_not_compile = False
+        model._compile_prefix = "model"
+        model._is_encoder = False
+        with mock.patch.dict(sys.modules,
+                             {"vllm.compilation.wrapper": wrapper_mod}):
+            self.adapter._rebind_compile_wrapper(model)
+        self.assertEqual(calls[0][0], "cleanup")
+        self.assertEqual(calls[1][0], "init")
+        self.assertIs(calls[1][4],
+                      self.adapter.SteeredMistralLarge5Model.forward)
 
 
 if __name__ == "__main__":
