@@ -14,8 +14,12 @@ keys, so the writer format here must not drift. `validate_gguf` is stdlib-only
 on purpose — it runs where the file is served, no torch, no gguf package:
 
 ```sh
-python3 ../../weightless.py validate some.gguf    # exit 1 on FAIL
+python3 captain_vector.py validate some.gguf    # direct positional form
+python3 captain_vector.py --validate some.gguf  # existing flag
+python3 ../../weightless.py validate some.gguf  # repository front door
 ```
+
+All three forms run the same stdlib-only validation and exit 1 on FAIL.
 
 Two more stdlib-only commands produce derived views of a shipped file — the
 GGUF stays canonical; `inspect` and `export` never create a second source of

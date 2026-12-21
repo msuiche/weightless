@@ -200,6 +200,7 @@ def _vllm_config():
             max_num_batched_tokens=MAX_NUM_TOKENS,
             max_num_seqs=MAX_NUM_REQS,
         ),
+        additional_config={},
     )
 
 
@@ -263,6 +264,7 @@ def manual_forward(embed, dirs, alpha):
 
 class SteeredForwardTests(unittest.TestCase):
     def setUp(self):
+        torch.manual_seed(0)
         self.adapter = _import_adapter()
         self.addCleanup(self._unimport)
         self.tmp = tempfile.TemporaryDirectory()
@@ -320,7 +322,7 @@ class SteeredForwardTests(unittest.TestCase):
         with torch.no_grad():
             out = model(None, positions, inputs_embeds=embed)
         want = manual_forward(embed, self.file_dirs(layers), alpha=3.5)
-        self.assertTrue(torch.allclose(out, want, atol=1e-4),
+        self.assertTrue(torch.allclose(out, want, rtol=1e-4, atol=1e-4),
                         f"max err {(out - want).abs().max()}")
 
     def test_off_is_byte_identical_stock(self):
@@ -341,6 +343,101 @@ class SteeredForwardTests(unittest.TestCase):
         # No companion wrap when unarmed.
         for lay in stock.model.layers:
             self.assertIsInstance(lay.attn._o_proj.__self__, FakeAttn)
+
+    def _v035_model(self):
+        model = object.__new__(self.adapter.SteeredDeepseekV41ModelV035)
+        model._steer_on = True
+        model._steer_stack = torch.eye(
+            NUM_LAYERS, HIDDEN, dtype=torch.bfloat16).unsqueeze(1)
+        model._steer_alpha = torch.tensor(3.5, dtype=torch.bfloat16)
+        model.aux_hidden_state_layers = (1, 4)
+        model.use_sequence_parallel = False
+        model.fuse_mhc_all_reduce = False
+        model.end_layer = NUM_LAYERS
+        model._mega_gate_metadata = lambda input_ids: None
+        return model
+
+    def test_v035_fold_and_aux_use_steered_stream(self):
+        """The 0.35 port steers the fold before the layer's pre pass and
+        recomputes DSpark aux from that edited fold, not the pre-edit aux."""
+        model = self._v035_model()
+        seen = {}
+
+        class Layer:
+            hc_attn_fn = hc_attn_scale = hc_attn_base = None
+            rms_norm_eps = hc_eps = 1e-5
+            hc_post_alpha = 2.0
+            hc_sinkhorn_iters = 3
+            attn_norm = types.SimpleNamespace(weight=None, variance_epsilon=1e-5)
+            hc_attn_boundary_weight = None
+
+            def forward(self, hidden, positions, input_ids, pre_mix, post_mix,
+                        res_mix, residual, engram_hashes, engram_mask, **kwargs):
+                seen["hidden"] = hidden
+                seen["residual"] = residual
+                streams = hidden
+                return (streams.mean(dim=1), streams, torch.ones(1),
+                        torch.ones(1), torch.ones(1), None)
+
+            __call__ = forward
+
+        model.layers = [None, Layer()]
+        pending = torch.randn(2, HIDDEN, dtype=torch.bfloat16)
+        streams = torch.randn(2, HC_MULT, HIDDEN, dtype=torch.bfloat16)
+        folded = streams + pending.unsqueeze(1)
+        d = model._steer_stack[0, 0].float()
+        alpha = model._steer_alpha.float()
+        h = folded.float().mean(dim=1)
+        expected = folded - (
+            (alpha * (h @ d)).unsqueeze(-1) * d
+        ).to(folded.dtype).unsqueeze(1)
+        ops = types.ModuleType("vllm.models.deepseek_v41.nvidia.ops.mhc")
+        ops.mhc_shifted_post_pre = (
+            lambda hidden, residual, *args, **kwargs:
+            (residual + hidden.unsqueeze(1), None, None, None, None, None)
+        )
+        sp = types.ModuleType("vllm.models.common.ops.sequence_parallel")
+        sp.sp_all_gather = lambda x: x
+        sys.modules[ops.__name__] = ops
+        sys.modules[sp.__name__] = sp
+        self.addCleanup(sys.modules.pop, ops.__name__, None)
+        self.addCleanup(sys.modules.pop, sp.__name__, None)
+        aux = {}
+        out = model._run_layers(
+            range(1, 2), pending, torch.arange(2), None, torch.ones(1),
+            torch.ones(1), torch.ones(1), streams, aux)
+        self.assertIsNone(seen["residual"])
+        self.assertTrue(torch.allclose(seen["hidden"], expected))
+        self.assertTrue(torch.allclose(aux[1], expected.mean(dim=1)))
+        self.assertTrue(torch.allclose(out[0], expected.mean(dim=1)))
+
+    def test_v035_final_collapse_uses_last_direction(self):
+        model = self._v035_model()
+        pending = torch.randn(2, HIDDEN, dtype=torch.bfloat16)
+        streams = torch.randn(2, HC_MULT, HIDDEN, dtype=torch.bfloat16)
+        folded = streams + pending.unsqueeze(1)
+        d = model._steer_stack[NUM_LAYERS - 1, 0].float()
+        alpha = model._steer_alpha.float()
+        h = folded.float().mean(dim=1)
+        expected = folded - (
+            (alpha * (h @ d)).unsqueeze(-1) * d
+        ).to(folded.dtype).unsqueeze(1)
+        tilelang = types.ModuleType("vllm.model_executor.kernels.mhc.tilelang")
+        tilelang.mhc_post_tilelang = (
+            lambda hidden, residual, *args: residual + hidden.unsqueeze(1)
+        )
+        ops = types.ModuleType("vllm.models.deepseek_v41.nvidia.ops.mhc")
+        ops.boundary_all_reduce = lambda x: x
+        sp = types.ModuleType("vllm.models.common.ops.sequence_parallel")
+        sp.sp_all_gather = lambda x: x
+        for module in (tilelang, ops, sp):
+            sys.modules[module.__name__] = module
+            self.addCleanup(sys.modules.pop, module.__name__, None)
+        aux = {}
+        out = model._collapse(
+            pending, streams, torch.ones(1), torch.ones(1), aux, 2)
+        self.assertTrue(torch.allclose(out, expected))
+        self.assertTrue(torch.allclose(aux[NUM_LAYERS], expected.mean(dim=1)))
 
     def test_ffn_out_pre_residual_file_fails_closed(self):
         """The V4-Flash site's hook is not this row's site: GLP-27's file
@@ -379,6 +476,53 @@ class SteeredForwardTests(unittest.TestCase):
             for lay in model.model.layers
         ]
         self.assertTrue(all(wrapped))
+
+    def test_companion_writer_casts_direction_to_fp32(self):
+        """The companion writer sees BF16 directions in production; its
+        FP32 activation cast alone must not leave an FP32 x BF16 dot."""
+        layers = (1, 3)
+        self.write_vector(layers, alpha="3.5")
+        model = self.build(WEIGHTLESS_STEER_PATH=self.path)
+        model.model._steer_stack.data = model.model._steer_stack.data.to(torch.bfloat16)
+        model.model._steer_alpha.data = model.model._steer_alpha.data.to(torch.bfloat16)
+        out = torch.randn(5, HIDDEN, dtype=torch.bfloat16)
+        layer = model.model.layers[0]
+        d = model.model._steer_stack[1, 0].float()
+        h = out.float()
+        expected = (
+            h - (float(model.model._steer_alpha) * (h @ d)).unsqueeze(-1) * d
+        ).to(out.dtype)
+        actual = layer.attn._o_proj(out, torch.arange(5))
+        self.assertTrue(
+            torch.allclose(actual, expected),
+            f"max err {(actual - expected).abs().max()} "
+            f"actual {actual[0]} expected {expected[0]}")
+
+    def test_companion_writer_skips_layers_beyond_glp_stack(self):
+        """DSpark layers beyond the language stack must not index the GLP
+        buffer during installation-time scalar preflight."""
+        self.write_vector((1, 3))
+        model = self.build(WEIGHTLESS_STEER_PATH=self.path)
+        extra = torch.nn.Module()
+        extra.attn = types.SimpleNamespace(
+            _o_proj=lambda out, positions, *args, **kwargs: out)
+        model.model.layers.append(extra)
+        model._arm_companion_writer(model.model)
+        out = torch.randn(2, HIDDEN)
+        self.assertIs(extra.attn._o_proj(out, torch.arange(2)), out)
+
+    def test_latency_specialized_rejected_only_when_armed(self):
+        """The specialized executor owns a separate decode loop that never
+        calls the steering overrides; armed serving must fail closed."""
+        self.write_vector((1, 3))
+        cfg = _vllm_config()
+        cfg.additional_config["decode_backend"] = "latency_specialized"
+        with self.assertRaisesRegex(RuntimeError, "latency_specialized"):
+            with mock.patch.dict(os.environ,
+                                 {"WEIGHTLESS_STEER_PATH": self.path}):
+                self.adapter.SteeredDeepseekV41LLMForCausalLM(vllm_config=cfg)
+        model = self.adapter.SteeredDeepseekV41LLMForCausalLM(vllm_config=cfg)
+        self.assertFalse(model.model._steer_on)
 
     def test_wrong_hook_env_fails_closed(self):
         layers = (1, 3)

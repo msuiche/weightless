@@ -94,10 +94,18 @@ import torch
 import torch.nn as nn
 
 from vllm.distributed import get_pp_group
-from vllm.models.deepseek_v4_1.nvidia.model import (
-    DeepseekV41LLMForCausalLM,
-    DeepseekV4Model,
-)
+try:
+    from vllm.models.deepseek_v41.nvidia.model import (
+        DeepseekV41LLMForCausalLM,
+        DeepseekV4Model,
+    )
+except ModuleNotFoundError as exc:  # vLLM <= 0.34 used deepseek_v4_1.
+    if exc.name not in {"vllm.models", "vllm.models.deepseek_v41"}:
+        raise
+    from vllm.models.deepseek_v4_1.nvidia.model import (
+        DeepseekV41LLMForCausalLM,
+        DeepseekV4Model,
+    )
 from vllm.sequence import IntermediateTensors
 
 from .base import SteeredModelMixin, _per_request_enabled
@@ -302,6 +310,114 @@ class SteeredDeepseekV41Model(DeepseekV4Model, SteeredModelMixin):
         return hidden_states
 
 
+class SteeredDeepseekV41ModelV035(SteeredDeepseekV41Model):
+    """vLLM 0.35 layer-loop port, preserving the spec-3 fold operation.
+
+    Upstream now fuses post+pre in ``mhc_shifted_post_pre`` and factors the
+    decoder loop into ``_run_layers``/``_collapse``. On an armed fold, run
+    that fused boundary to obtain its residual, steer the residual, then
+    enter the layer with no pending write. The layer's residual-is-None path
+    recomputes pre from the steered stream, exactly as its Engram path does.
+    """
+
+    def forward(self, *args, **kwargs):
+        # Bypass the pre-0.35 copied forward above us in the MRO.
+        return DeepseekV4Model.forward(self, *args, **kwargs)
+
+    def _run_layers(self, layer_ids, hidden_states, positions, input_ids,
+                    pre_mix, post_mix, res_mix, residual,
+                    aux_hidden_by_layer, engram_hashes=None, engram_mask=None):
+        if not self._steer_on:
+            return DeepseekV4Model._run_layers(
+                self, layer_ids, hidden_states, positions, input_ids,
+                pre_mix, post_mix, res_mix, residual, aux_hidden_by_layer,
+                engram_hashes, engram_mask)
+        from vllm.models.deepseek_v41.nvidia.ops.mhc import (
+            mhc_shifted_post_pre,
+        )
+        from vllm.models.common.ops.sequence_parallel import sp_all_gather
+
+        full_num_tokens = positions.shape[0]
+        mega_gate_metadata = self._mega_gate_metadata(input_ids)
+        for idx in layer_ids:
+            layer = self.layers[idx]
+            previous_aux = None
+            if residual is not None:
+                # Materialize the same fold the stock call fuses into pre.
+                # This entry point also accepts a deferred MoE output; the
+                # simpler mhc_post_tilelang helper cannot.
+                (folded, _, _, _, _, _) = mhc_shifted_post_pre(
+                    hidden_states, residual, post_mix, res_mix,
+                    layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base,
+                    layer.rms_norm_eps, layer.hc_eps, layer.hc_eps,
+                    layer.hc_post_alpha, layer.hc_sinkhorn_iters,
+                    pre_mix=pre_mix,
+                    norm_weight=layer.attn_norm.weight,
+                    norm_eps=layer.attn_norm.variance_epsilon,
+                    capture_aux=False,
+                    stream=None,
+                    reduce_results=self.fuse_mhc_all_reduce,
+                    boundary_weight=layer.hc_attn_boundary_weight,
+                )
+                d = self._steer_stack[idx - 1, 0] if idx >= 1 else (
+                    self._steer_stack.new_zeros(self._steer_stack.shape[-1])
+                )
+                d = d.float()
+                alpha = self._steer_alpha.float()
+                h = folded.float().mean(dim=1)
+                folded = folded - (
+                    (alpha * (h @ d)).unsqueeze(-1) * d
+                ).to(folded.dtype).unsqueeze(1)
+                if idx in self.aux_hidden_state_layers:
+                    previous_aux = folded.mean(dim=1)
+                hidden_states = folded
+                residual = None
+                post_mix = None
+                res_mix = None
+            hidden_states, residual, post_mix, res_mix, pre_mix, _ = layer(
+                hidden_states, positions, input_ids,
+                pre_mix, post_mix, res_mix, residual,
+                engram_hashes, engram_mask,
+                capture_previous_aux=False,
+                mega_gate_metadata=mega_gate_metadata,
+            )
+            if previous_aux is not None:
+                if self.use_sequence_parallel:
+                    previous_aux = sp_all_gather(previous_aux)[:full_num_tokens]
+                aux_hidden_by_layer[idx] = previous_aux
+        assert residual is not None and post_mix is not None
+        assert res_mix is not None and pre_mix is not None
+        return hidden_states, residual, post_mix, res_mix, pre_mix
+
+    def _collapse(self, hidden_states, residual, post_mix, res_mix,
+                  aux_hidden_by_layer, full_num_tokens):
+        if not self._steer_on:
+            return DeepseekV4Model._collapse(
+                self, hidden_states, residual, post_mix, res_mix,
+                aux_hidden_by_layer, full_num_tokens)
+        from vllm.model_executor.kernels.mhc.tilelang import mhc_post_tilelang
+        from vllm.models.deepseek_v41.nvidia.ops.mhc import boundary_all_reduce
+        from vllm.models.common.ops.sequence_parallel import sp_all_gather
+
+        assert isinstance(hidden_states, torch.Tensor)
+        if self.fuse_mhc_all_reduce:
+            hidden_states = boundary_all_reduce(hidden_states)
+        hidden_states = mhc_post_tilelang(
+            hidden_states, residual, post_mix, res_mix)
+        d = self._steer_stack[self.end_layer - 1, 0].float()
+        alpha = self._steer_alpha.float()
+        h = hidden_states.float().mean(dim=1)
+        hidden_states = hidden_states - (
+            (alpha * (h @ d)).unsqueeze(-1) * d
+        ).to(hidden_states.dtype).unsqueeze(1)
+        if self.end_layer in self.aux_hidden_state_layers:
+            final_aux = hidden_states.mean(dim=1)
+            if self.use_sequence_parallel:
+                final_aux = sp_all_gather(final_aux)[:full_num_tokens]
+            aux_hidden_by_layer[self.end_layer] = final_aux
+        return hidden_states
+
+
 class SteeredDeepseekV41LLMForCausalLM(DeepseekV41LLMForCausalLM):
     """Registry shadow for `DeepseekV41ForCausalLM`'s language model.
 
@@ -319,7 +435,11 @@ class SteeredDeepseekV41LLMForCausalLM(DeepseekV41LLMForCausalLM):
                 "WEIGHTLESS_ENABLE_MILESTONE_2 to serve with scalar steering."
             )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self.model.__class__ = SteeredDeepseekV41Model
+        self.model.__class__ = (
+            SteeredDeepseekV41ModelV035
+            if hasattr(self.model, "_run_layers")
+            else SteeredDeepseekV41Model
+        )
         scheduler_config = vllm_config.scheduler_config
         self.model._wire_steering(
             dtype=vllm_config.model_config.dtype,
@@ -331,15 +451,22 @@ class SteeredDeepseekV41LLMForCausalLM(DeepseekV41LLMForCausalLM):
         armed = self.model._steer_core.dirs != {}
         self.model._steer_on = armed
         if armed:
+            additional = getattr(vllm_config, "additional_config", None) or {}
+            if additional.get("decode_backend") == "latency_specialized":
+                raise RuntimeError(
+                    "latency_specialized bypasses the DSV4.1 fold and collapse "
+                    "steering hooks. Use the default decode backend when GLP "
+                    "steering is armed; refusing to serve unsteered decode."
+                )
             self._arm_companion_writer(self.model)
 
     def _arm_companion_writer(self, model) -> None:
         """Wrap each layer's attn._o_proj with the spec-mandated companion
         projection (same stack, same alpha). The candidate tree's call site
-        passes keywords, so the closure forwards *args/**kwargs. Zero row or
-        alpha 0 is a numeric no-op; the wrap is inert until buffers fill."""
+        passes keywords, so the closure forwards *args/**kwargs. Scalar tensor
+        reads happen here, before CUDA graph capture, never inside the writer."""
         stack = model._steer_stack
-        alpha = model._steer_alpha
+        alpha = float(model._steer_alpha)
         layers = [lay for lay in model.layers]
         for i, lay in enumerate(layers, start=1):
             lay._ds41_lid = i
@@ -347,19 +474,22 @@ class SteeredDeepseekV41LLMForCausalLM(DeepseekV41LLMForCausalLM):
             if attn is None or getattr(attn, "_ds41_wrapped", False):
                 continue
             orig = attn._o_proj
+            active = (
+                1 <= i < stack.shape[0]
+                and alpha != 0.0
+                and float(stack[i, 0].norm()) > 0.0
+            )
 
             def wrap(o, pos, *args, _self=lay, _f=orig, _stack=stack,
-                     _alpha=alpha, **kwargs):
+                     _alpha=alpha, _active=active, **kwargs):
                 out = _f(o, pos, *args, **kwargs)
                 lid = getattr(_self, "_ds41_lid", None)
-                if lid is None or not (1 <= lid < _stack.shape[0]):
+                if not _active or lid is None or not (1 <= lid < _stack.shape[0]):
                     return out
-                d = _stack[lid, 0]
-                if float(d.norm()) <= 0.0 or float(_alpha) == 0.0:
-                    return out
+                d = _stack[lid, 0].float()
                 h = out.float()
                 return (
-                    h - (float(_alpha) * (h @ d)).unsqueeze(-1) * d
+                    h - (_alpha * (h @ d)).unsqueeze(-1) * d
                 ).to(out.dtype)
 
             attn._o_proj = wrap

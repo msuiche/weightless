@@ -4,6 +4,20 @@ Date-based sections — the repo has no versioned releases yet; captain-vector
 carries its own version numbers. Newest first. Steering-effectiveness numbers
 live in `BENCHMARK.md`; this file tracks what shipped.
 
+## 2026-12-20
+
+### vLLM 0.35 DSV4.1 adapter + Captain validate CLI
+- **DSV4.1 GLP-27 on vLLM 0.35** — supports the `deepseek_v41` package rename
+  and the `_run_layers` / `_collapse` model layout while retaining the legacy
+  adapter. The 0.35 path materializes the upstream fused post/pre boundary,
+  applies the spec-3 mean projection with FP32 coefficients and a stream-dtype
+  delta, recomputes DSpark auxiliary states from the steered fold, and preserves
+  off-is-stock delegation and the companion attention writer. Armed steering
+  rejects `latency_specialized`, whose separate decode loop bypasses both hooks.
+- **Captain Vector validate** — direct `captain_vector.py validate FILE` now
+  works alongside the existing `--validate FILE` flag and the
+  `weightless.py validate FILE` front door.
+
 ## 2026-12-18
 
 ### Rust GLP v1–v3 reader
