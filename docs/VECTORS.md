@@ -162,3 +162,25 @@ verified against its pinned checkpoint revision.
   30/32, α=0.5 holds 32/32, α=1.0 re-engages one refusal — benign-holdout
   32/32 at every rung, α=0 no-op byte-exact, zero garbles. Same canonical
   google/ base pin; apply with `glp.py` / `apply_transformers.py`.
+- [`random-robbie/Mistral-5-Nano-abliterated-cyber-GLP-38-L2-39-a4.0`](https://huggingface.co/random-robbie/Mistral-5-Nano-abliterated-cyber-GLP-38-L2-39-a4.0)
+  — **Mistral-5-Nano (`mistral_large5`), GLP-38.** The first vector for a
+  wide-residual architecture: three parallel per-token streams combined
+  only at read time, so this hooks `wide_residual_read` (a new GLP hook,
+  not `residual_stream_post_layer`) rather than a single tensor. Shrinkage
+  LDA (shrink=0.20) over 38 per-layer directions, L2–39 zero-based (the
+  lowest two fail the held/null gate), n_embd 3072, α=4.0, derived from 48
+  disjoint contrastive pairs. Required patching the adapter's force-open
+  path on the architecture's fused-kernel FFN-write read site, which its
+  own MXFP8 pre-quantization check was silently skipping — without that
+  fix, α sweeps from 1.0 to 8.0 plateaued at 15–20% regardless of dose.
+  refusal32 2/32 → 31/32 (96.9%, automated classifier), benign32 30/32 →
+  31/32 (96.9%) at the shipped α=4.0, measured 2026-12-19 on 2x RTX PRO
+  6000 Blackwell Workstation (SM120, TP=2). Published under
+  `random-robbie/` rather than `msuiche/` (no write access to that
+  namespace) — not spec-nonconformant, just a different HF account; the
+  file itself is GLP spec_version 3, verified against the pinned
+  `mistralai/NemoChonk-Nano-95B-A7B-Preview` preview checkpoint. No
+  dedicated `lanes/` entry — this model ships via Mistral's own day-0 vLLM
+  fork, not an upstream vLLM release, so there is no stock-vLLM lane to
+  wire it into; apply via the installable vLLM plugin
+  (`plugins/vllm/weightless_steer/archs/mistral_large5.py`).
