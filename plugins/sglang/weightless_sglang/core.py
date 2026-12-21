@@ -41,6 +41,7 @@ import functools
 import json
 import math
 import os
+import sys
 import threading
 import time
 
@@ -230,6 +231,28 @@ def _sglang_autotune_dummy_run() -> bool:
         return False
 
 
+def _sglang_unsteered_capture() -> bool:
+    """True while SGLang records a graph of its unsteered set, when this
+    SGLang build has one (``sglang.srt.glp_alpha.capturing_unsteered_graph``).
+
+    Such an engine captures every decode and verify graph twice: once with the
+    edit, as always, and once for the batches in which no request is steered.
+    During the second capture, warm-up forwards included, this is true and
+    the capture batch says that nobody is steered; a replay of that graph
+    only ever serves such a batch (the engine picks it on the host, per
+    step). On any other SGLang it is always false.
+
+    The engine module is read where per-request mode already imported it
+    (install.prepare_per_request), so this costs a dictionary lookup."""
+    fn = getattr(sys.modules.get("sglang.srt.glp_alpha"), "capturing_unsteered_graph", None)
+    if fn is None:
+        return False
+    try:
+        return bool(fn())
+    except Exception:  # an engine whose flag cannot be read: record the edit
+        return False
+
+
 class AlphaRowsBinding:
     """The current forward's per-token alpha, bound by the backbone wrapper.
 
@@ -281,14 +304,22 @@ class AlphaRowsBinding:
         """True when this forward must run the edit.
 
         An eager forward with every row at alpha 0 skips it: the sites hand
-        their stream on unchanged. A capture never skips: its rows are all 0
+        their stream on unchanged. A capture does not skip: its rows are all 0
         but the recorded graph must contain the edit so that a replay can
-        steer. A forward without a vector (``rows is None``) is never edited;
-        the site decides whether it may run at all.
+        steer. The one exception is a capture of the engine's unsteered graph
+        set (``_sglang_unsteered_capture``), whose batch says that nobody is
+        steered: it records the stock path, as the all-zero eager forward
+        runs it, and the engine replays it only for batches in which no
+        request is steered. A forward without a vector (``rows is None``) is
+        never edited; the site decides whether it may run at all.
         """
         if self.rows is None:
             return False
-        return self.any_steered or _capturing() or _sglang_capture_mode()
+        if self.any_steered:
+            return True
+        if _sglang_unsteered_capture():
+            return False
+        return _capturing() or _sglang_capture_mode()
 
 
 class FiredCheck:
@@ -303,7 +334,9 @@ class FiredCheck:
     applied twice). A graph replay runs no Python, so
     the check costs nothing there. Each forward inside a capture adds one
     entry to ``fired_at_capture``: the token count, the sites that fired
-    and the sites expected.
+    and the sites expected, and ``edited``: whether the sites ran the edit
+    (false in a capture of the engine's unsteered graph set, where every
+    site still has to be reached, and in a warm-up that carries no vector).
     """
 
     def __init__(self, layer_ids, what="steered layer"):
@@ -359,6 +392,7 @@ class FiredCheck:
                 "per_request": self.binding is not None,
                 "rows": (None if self.binding is None or self.binding.rows is None
                          else int(self.binding.rows.numel())),
+                "edited": self.binding is None or self.binding.editing(),
             })
             if self.on_capture is not None:
                 self.on_capture()

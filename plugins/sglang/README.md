@@ -121,6 +121,23 @@ What the plugin does in this mode:
   recomputed from the copies for every row. The plugin's CPU tests do not
   show that an alpha-0 request served that way reads exactly as on a stock
   engine; measure it on your model before relying on it;
+- on an engine that also captures an **unsteered graph set**, a decode or
+  verify step in which no request is steered runs no edit either. Such an
+  engine captures every graph twice at start-up: once with the edit, as
+  above, and once more with its mark set
+  (`sglang.srt.glp_alpha.capturing_unsteered_graph`) and a capture batch
+  that says nobody is steered. In that second capture every site hands its
+  stream on unchanged, exactly as in the all-zero eager forward of the first
+  point, so the graph it records is SGLang's own. At each step the engine
+  then picks the graph on the host from the batch's `glp_any_steered`: the
+  second set when no request is steered, the first as soon as one is (its
+  alpha-0 neighbours then pass through the edit as before). The plugin
+  declares its support at install (`mark_unsteered_graphs_supported`), the
+  boot line says whether the engine has the feature, and the manifest marks
+  each capture `edited: true` or `false`. The engine's own switch turns the
+  second set off (`SGLANG_GLP_UNSTEERED_GRAPHS=0` on the Thireus fork of
+  SGLang). An engine without the mark, stock SGLang included, captures one
+  set and nothing here changes;
 - a capture that arrives without the vector fails the boot rather than
   record an unsteered graph. An eager forward without it fails closed too,
   unless it has no token rows or is SGLang's FlashInfer autotune warm-up,
