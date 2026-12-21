@@ -62,7 +62,8 @@ from test_archs import _trees, _parse, _cls, _fn, _src, _flat, unit_dirs  # noqa
 from weightless_sglang import core as wcore  # noqa: E402
 from weightless_sglang.archs import ARCH, EDIT, PREFLIGHT, REFUSED, SPECIAL, VARIANTS  # noqa: E402
 from weightless_sglang.archs import dsv41 as A  # noqa: E402
-from weightless_sglang.install import install_steering, resolve_row  # noqa: E402
+from weightless_sglang.install import (MODEL_HINT_ENV, install_steering,  # noqa: E402
+                                     resolve_row)
 
 ROW = A.ROW_NAME
 RES = "residual_stream_post_layer"
@@ -1029,6 +1030,104 @@ def _dsv41_config():
     if p and os.path.isdir(p):
         p = os.path.join(p, "config.json")
     return p if p and os.path.isfile(p) else None
+
+
+class ModelHint(Base):
+    """WEIGHTLESS_STEER_MODEL_HINT: a file whose model_hint names one model
+    (here 'dsv41-flash-1214') loads only where the operator declared that
+    exact name; the model-type files load as before."""
+
+    ONE = "dsv41-flash-1214"
+    OTHER = "dsv41-flash-1017"
+
+    def refused(self, regex):
+        run = runner()
+        with self.assertRaisesRegex(RuntimeError, regex):
+            self.install(run)
+        self.assertEqual(self.wrapped(run), [])
+
+    def accepted(self, declared):
+        run = runner()
+        rec = self.install(run)
+        self.assertEqual(self.wrapped(run), list(range(1, 40)))
+        self.assertEqual(rec["model_hint_declared"], declared)
+        return rec
+
+    def test_named_file_needs_its_own_declaration(self):
+        self.write(hint=self.ONE)
+        self.refused(r"model_hint='dsv41-flash-1214' but this model is \['deepseek_v41'\]")
+        os.environ[MODEL_HINT_ENV] = self.OTHER
+        self.refused(r"model_hint='dsv41-flash-1214' but this model is "
+                     r"\['deepseek_v41', 'dsv41-flash-1017'\]")
+        os.environ[MODEL_HINT_ENV] = self.ONE
+        rec = self.accepted(self.ONE)
+        self.assertEqual(rec["model_hint"], self.ONE)
+
+    def test_model_type_file_is_unchanged(self):
+        self.write(hint="deepseek_v41")
+        self.assertEqual(self.accepted(None)["model_hint"], "deepseek_v41")
+        for name in (self.ONE, self.OTHER):
+            with self.subTest(name):
+                os.environ[MODEL_HINT_ENV] = name
+                self.accepted(name)
+
+    def test_declaration_does_not_admit_other_files(self):
+        os.environ[MODEL_HINT_ENV] = self.ONE
+        self.write(hint="qwen3_5", seed=3)
+        self.refused(r"model_hint='qwen3_5'")
+        self.write(hint="deepseek_v4", seed=2)
+        self.refused(r"is a DeepSeek-V4 file \(model_hint='deepseek_v4'\)")
+
+    def test_bad_declarations(self):
+        self.write(hint=self.ONE)
+        for name, regex in (("qwen3_5", r"model hint of another architecture"),
+                            ("deepseek_v4", r"model hint of another architecture"),
+                            (f"{self.ONE},{self.OTHER}", r"must be one model name"),
+                            (f"{self.ONE} x", r"must be one model name")):
+            with self.subTest(name):
+                os.environ[MODEL_HINT_ENV] = name
+                self.refused(regex)
+        for blank in ("", "  "):
+            with self.subTest(repr(blank)):
+                os.environ[MODEL_HINT_ENV] = blank
+                self.refused(r"model_hint='dsv41-flash-1214'")
+
+    # A V4.1 model's own name can start with deepseek_v4, the prefix the row
+    # refuses DeepSeek-V4 files by.
+    V41 = "deepseek_v41-flash-1214"
+
+    def test_v41_named_file_loads_where_declared(self):
+        self.write(hint=self.V41)
+        os.environ[MODEL_HINT_ENV] = self.V41
+        self.assertEqual(self.accepted(self.V41)["model_hint"], self.V41)
+
+    def test_v41_named_file_refusal_names_the_variable(self):
+        self.write(hint=self.V41)
+        self.refused(rf"model_hint='{self.V41}' but this model is \['deepseek_v41'\]\. "
+                     rf".*{MODEL_HINT_ENV}")
+        os.environ[MODEL_HINT_ENV] = self.ONE
+        self.refused(rf"model_hint='{self.V41}' but this model is "
+                     rf"\['deepseek_v41', 'dsv41-flash-1214'\]")
+
+    def test_v4_files_stay_refused_under_another_declared_name(self):
+        for declared in (self.V41, "deepseek_v4-flash-0731"):
+            os.environ[MODEL_HINT_ENV] = declared
+            for seed, hint in enumerate(("deepseek_v4", "deepseek_v4-flash-0917"), 2):
+                with self.subTest(declared=declared, hint=hint):
+                    self.write(hint=hint, seed=seed)
+                    self.refused(rf"is a DeepSeek-V4 file \(model_hint='{hint}'\)")
+        # declared deepseek_v4-flash-0731: no other file gets in through it
+        self.write(hint=self.V41, seed=4)
+        self.refused(rf"model_hint='{self.V41}'")
+
+    def test_declared_name_is_taken_as_is(self):
+        """Even a name the row would read as a DeepSeek-V4 file loads when it
+        is exactly the declared one."""
+        name = "deepseek_v4.1-flash-1214"
+        self.write(hint=name)
+        self.refused(r"is a DeepSeek-V4 file \(model_hint='deepseek_v4\.1-flash-1214'\)")
+        os.environ[MODEL_HINT_ENV] = name
+        self.accepted(name)
 
 
 @unittest.skipUnless(_dsv41_config(), "set WEIGHTLESS_TEST_DSV41_CONFIG to the DeepSeek-V4.1 config.json")

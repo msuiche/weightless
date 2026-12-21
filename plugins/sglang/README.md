@@ -81,6 +81,7 @@ the variable and also runs stock, so no log line means no steering.
 | `WEIGHTLESS_STEER_PATH` | unset | the GLP `.gguf` file. Unset: nothing is registered, SGLang runs stock |
 | `WEIGHTLESS_STEER_ALPHA` | the file's `glp.alpha_default` | the strength: 0 changes nothing (bit-identical to stock), 1 removes the component along `d̂`, 2 reflects it |
 | `WEIGHTLESS_STEER_LAYERS` | every layer in the file | comma list of layer ids to steer (global ids, as in the file); on a looped model, execution steps counted from 0 |
+| `WEIGHTLESS_STEER_MODEL_HINT` | unset | the served model's own name, for a file whose `controlvector.model_hint` names one model (for example `dsv41-flash-1214`) rather than the model type (`deepseek_v41`). The file is accepted when its hint is the model type, one of the row's hints, or exactly this name; any other hint still fails the boot. One name; the model type or row hint of another architecture is refused |
 | `WEIGHTLESS_STEER_HOOK` | unset | if set, must equal the file's `glp.hook_point`; anything else fails the boot |
 | `WEIGHTLESS_STEER_KERNEL` | `auto` | `auto`, `triton` or `torch` (see Kernel) |
 | `WEIGHTLESS_STEER_MANIFEST_DIR` | unset | writes `weightless-manifest-<pid>.json` per rank: row, site, width, layers, alpha, file sha256, kernel and why, and the sites that ran in each CUDA-graph capture |
@@ -364,7 +365,7 @@ SGLang package folders for the structure tests, os.pathsep separated). The
 tests that run SGLang's own code need SGLang in the environment; the
 GLM-5.3-Flash and Qwen3.8-27B ones build the real model classes from the two
 config files (`tests/test_archs/sglang_tiny.py`) and run on either SGLang
-layout. Every skip names what is missing. The suite has 557 tests (481
+layout. Every skip names what is missing. The suite has 571 tests (481
 before per-request alpha, whose own are `tests/test_per_request.py` and
 `tests/test_archs/test_per_request_tiny.py`; 407
 before the DeepSeek-V4.1 row, whose own are `tests/test_archs/test_dsv41.py`, `test_dsv41_stages.py`
