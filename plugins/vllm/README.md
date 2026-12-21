@@ -2,15 +2,15 @@
 
 Applies `h ← h − α(h·d̂)d̂` on the post-layer residual stream of every
 steered decoder layer, with per-layer unit directions `d̂` from a GLP GGUF
-control vector (`../docs/spec/GLP.md`). This is the plugin successor to the
+control vector (`../../docs/spec/GLP.md`). This is the plugin successor to the
 `../patches/hotfix-*-steering-projective.py` fleet: same container gates,
 same CUDA-graph discipline (dense zero-padded stack indexed by global
 layer id, tensor alpha buffer, unconditional apply, fail-closed), but no
 in-container file rewrites — vLLM's `vllm.general_plugins` entry point
 shadows the model class in the `ModelRegistry` with a steered subclass.
-Design: `../docs/vllm-plugin-design.md`, path (1).
+Design: `../../docs/vllm-plugin-design.md`, path (1).
 
-The same GLP files run on SGLang through `../plugins/sglang/`, which imports
+The same GLP files run on SGLang through `../sglang/`, which imports
 this package's `container` and `core` (install both; vLLM itself is not
 needed there).
 
@@ -19,7 +19,7 @@ needed there).
 Into the same environment that runs vLLM:
 
 ```bash
-pip install /path/to/weightless/vllm-plugin
+pip install /path/to/weightless/plugins/vllm
 ```
 
 ## Serve
@@ -162,11 +162,11 @@ GPU-validated on BOTH bases (Modal 4×H100, RedHatAI NVFP4 checkpoint):
 - Day-0 fork image (2026-09-18, compiled mode): cyber32 exactly the
   hotfix reference at 31/32, benign32 clean, refusal32 2→9/32 vs the
   hotfix's 1→21/32 — the stack's stock baseline is stiffer; numbers in
-  `../BENCHMARK.md`.
+  `../../BENCHMARK.md`.
 
 The other eight new archs are GPU-validated
 2026-09-19 on Modal (full eval for dsv4/qwen38/qwen38fn/ouro/inkling,
-boot+smoke for hy4/glm53xl/kimi-k3 — numbers in `../BENCHMARK.md`, raw
+boot+smoke for hy4/glm53xl/kimi-k3 — numbers in `../../BENCHMARK.md`, raw
 artifacts in `../modal/out-<arch>-plugin-test/`). Each additional lane is
 one module under `weightless_steer/archs/`.
 
@@ -224,7 +224,7 @@ one module under `weightless_steer/archs/`.
 No GPU, no vllm install needed (torch + numpy only):
 
 ```bash
-cd vllm-plugin && python -m unittest discover -s tests
+cd plugins/vllm && python -m unittest discover -s tests
 ```
 
 The request-policy tests need neither (stdlib only):
