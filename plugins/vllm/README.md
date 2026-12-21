@@ -3,7 +3,7 @@
 Applies `h ← h − α(h·d̂)d̂` on the post-layer residual stream of every
 steered decoder layer, with per-layer unit directions `d̂` from a GLP GGUF
 control vector (`../../docs/spec/GLP.md`). This is the plugin successor to the
-`../patches/hotfix-*-steering-projective.py` fleet: same container gates,
+`../../patches/hotfix-*-steering-projective.py` fleet: same container gates,
 same CUDA-graph discipline (dense zero-padded stack indexed by global
 layer id, tensor alpha buffer, unconditional apply, fail-closed), but no
 in-container file rewrites — vLLM's `vllm.general_plugins` entry point
@@ -134,7 +134,7 @@ landed upstream via [PR #53906](https://github.com/vllm-project/vllm/pull/53906)
 the adapter imports `vllm.models.glm5next.common.model`, falling back to the
 day-0 fork image's `nvidia.model`) — serve it on stock, NOT the day-0 fork:
 the fork's breakable cudagraphs crash deterministically at first inference
-with a modified checkpoint (see `../TROUBLESHOOTING.md`). glm5next is
+with a modified checkpoint (see `../../TROUBLESHOOTING.md`). glm5next is
 GPU-validated on BOTH bases (Modal 4×H100, RedHatAI NVFP4 checkpoint):
 
 - **Stock vLLM 0.31.0** (`vllm/vllm-openai:v0.31.0`, 2026-10-06,
@@ -155,7 +155,7 @@ GPU-validated on BOTH bases (Modal 4×H100, RedHatAI NVFP4 checkpoint):
   and refusal32 2/32 at α=0 (fork-lane α=0: 3/32 and 2/32; read on the
   `--enable-lora` arm's base side), and 1/8 delivered on the shared
   cyber-probe subset for both stock and α=0. Bit-exact α=0 is parked as a
-  possible redesign (`../IDEAS.md` #11). LoRA smoke on the same image
+  possible redesign (`../../IDEAS.md` #11). LoRA smoke on the same image
   (`--enable-lora`, random-init rank-8 `o_proj` adapter — nothing trained):
   the stock wrapper inherits `SupportsLoRA` from Glm4v, the adapter loads
   and lists as `smoke-lora`, and 12/12 probes diverge from base coherently.
