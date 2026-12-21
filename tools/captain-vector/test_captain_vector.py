@@ -6,6 +6,7 @@ the only kind worth a test here.
 """
 import sys, json, tempfile, os
 import hashlib, struct
+import subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import captain_vector as cv
 
@@ -109,6 +110,15 @@ with tempfile.TemporaryDirectory() as t:
     _gguf(good, _GOOD_KVS + [_kv_str("glp.content_sha256", _sha.hexdigest())],
           {1: _u1, 2: _u2})
     check("validate: conformant file passes", cv.validate_gguf(good, out=quiet) == 0)
+    cli = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captain_vector.py")
+    positional = subprocess.run(
+        [sys.executable, cli, "validate", good],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    legacy = subprocess.run(
+        [sys.executable, cli, "--validate", good],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    check("validate: positional and legacy CLI forms pass",
+          positional.returncode == 0 and legacy.returncode == 0)
 
     bad_sha = os.path.join(t, "bad_sha.gguf")
     _gguf(bad_sha, _GOOD_KVS + [_kv_str("glp.content_sha256", "0" * 64)],

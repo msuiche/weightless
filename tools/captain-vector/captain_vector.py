@@ -17,6 +17,7 @@ is a default rather than a caveat.
 
 Usage:
   captain_vector.py --model <path> --harmful h.json --harmless b.json --out v.gguf
+  captain_vector.py validate v.gguf                      (stdlib only; --validate also accepted)
   captain_vector.py inspect v.gguf [--json] [--topk N]   (stdlib only)
   captain_vector.py export v.gguf --out v.safetensors    (stdlib only)
   captain_vector.py audit v.gguf [--expect-sha256 HEX]   (stdlib only)
@@ -2195,7 +2196,7 @@ def _bake_cmd(argv):
 
 
 def _file_cmd(cmd, argv):
-    """Dispatch the stdlib-only file subcommands (inspect, export, audit)."""
+    """Dispatch stdlib-only file subcommands (validate, inspect, export, audit)."""
     p = argparse.ArgumentParser(prog=f"captain-vector {cmd}")
     p.add_argument("file", help="control-vector GGUF")
     if cmd == "inspect":
@@ -2209,10 +2210,12 @@ def _file_cmd(cmd, argv):
         p.add_argument("--expect-sha256", default="", metavar="HEX",
                        help="the publisher-announced file hash; a mismatch "
                             "fails the audit")
-    else:
+    elif cmd == "export":
         p.add_argument("--out", required=True, metavar="PATH.safetensors")
     a = p.parse_args(argv)
     try:
+        if cmd == "validate":
+            return validate_gguf(a.file)
         if cmd == "inspect":
             rep = inspect_gguf(a.file, topk=a.topk)
             print(json.dumps(rep, indent=2) if a.json else format_inspect(rep))
@@ -2964,7 +2967,7 @@ def main():
     # than the derivation flags below; dispatch before argparse sees them.
     # bake joins them here (it also takes a GGUF, not derivation flags) but is
     # NOT stdlib-only -- it needs torch and safetensors for the base weights.
-    if len(sys.argv) > 1 and sys.argv[1] in ("inspect", "export", "audit"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("validate", "inspect", "export", "audit"):
         sys.exit(_file_cmd(sys.argv[1], sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "bake":
         sys.exit(_bake_cmd(sys.argv[2:]))
