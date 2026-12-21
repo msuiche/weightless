@@ -104,7 +104,16 @@ stream; the site is the materialized post-layer `hc_post` stream flattened
 to `mhc_num_residual_streams × hidden`, and the adapter defers the last
 layer's in-decoder contract so the final layer is steered too — see the
 adapter docstring), `DeepseekV4ForCausalLM` (dsv4 / DeepSeek-V4-Flash —
-the pre-fold FFN write, `ffn_out_pre_residual`), `Qwen3_5ForCausalLM` +
+the pre-fold FFN write, `ffn_out_pre_residual`), `DeepseekV41ForCausalLM`
+(dsv41 / DeepSeek-V4.1-Flash-1017 — the spec-3 `hc_fold_pre_engram` site,
+with mean projection over the four hyper-connection copies and the companion
+attention writer). Both the legacy `deepseek_v4_1` package and vLLM 0.35's
+`deepseek_v41` package are supported. The 0.35 adapter handles the fused
+post/pre boundary in `_run_layers` / `_collapse` and recomputes DSpark
+auxiliary states from the steered fold; with steering off it delegates to the
+stock path. Armed steering refuses `additional_config.decode_backend =
+"latency_specialized"` because that separate decode loop bypasses both hooks;
+use the default decode backend. `Qwen3_5ForCausalLM` +
 its multimodal wrapper (qwen38 / Qwen3.8-27B — decomposed post-layer
 stream), `Qwen4Exp*`/`Qwen3_8FlashNext*` (qwen38fn / Qwen3.8-Flash-Next —
 the materialized delayed-combine hyper-connection stream at derivation
