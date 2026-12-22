@@ -4,6 +4,23 @@ Date-based sections — the repo has no versioned releases yet; captain-vector
 carries its own version numbers. Newest first. Steering-effectiveness numbers
 live in `BENCHMARK.md`; this file tracks what shipped.
 
+## 2026-12-21 (SGLang plugin)
+
+### Changed
+- **`plugins/sglang/`: per-request mode leaves an engine's unsteered graph
+  capture alone.** A captured decode or verify graph contains the edit, so
+  every replay pays for it even when no request in the batch is steered. An
+  SGLang build that also captures each graph without the edit
+  (`sglang.srt.glp_alpha` with `mark_unsteered_graphs_supported` and
+  `capturing_unsteered_graph`; the Thireus fork of SGLang) asks the plugin
+  to stay out of that second capture: the sites hand their stream on
+  unchanged there, as they already do in an eager forward whose rows are all
+  0, and the engine replays that graph for the batches in which no request
+  is steered. A batch that says somebody is steered is always edited. The
+  plugin declares its support at install, the boot line reports it, and each
+  capture in the manifest carries `edited`. On an engine without those two
+  names, stock SGLang included, nothing changes.
+
 ## 2026-12-20
 
 ### vLLM 0.35 DSV4.1 adapter + Captain validate CLI

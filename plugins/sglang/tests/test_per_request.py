@@ -15,6 +15,11 @@ CPU only:
   edits and refuses to run without the vector, and a forward without the
   vector fails closed unless it has no token rows or is SGLang's autotune
   warm-up; so does a backbone forward whose forward batch cannot be found;
+- a capture of an engine's unsteered graph set (its mark, and a batch that
+  says nobody is steered) records no edit and still reaches every site; a
+  batch that says somebody is steered is edited whatever the mark says; the
+  plugin declares its support only to an engine that has both the mark and
+  the declaration, and an engine without them gets today's captures;
 - a row vector of the wrong length, layout, dtype or device fails closed, in
   the sites and in the fused kernels' wrappers (before anything is launched);
 - the codecs in per-request mode: the tuple codec, the forward wrapper, the
@@ -115,10 +120,16 @@ def eager():
 
 
 class _patches:
-    def __init__(self, *, capturing, capture_mode, autotune):
+    """``unsteered``: the engine's mark of a capture of its unsteered graph
+    set (None leaves the plugin's own reading of the engine in place)."""
+
+    def __init__(self, *, capturing, capture_mode, autotune, unsteered=None):
         self.p = [mock.patch.object(wcore, "_capturing", return_value=capturing),
                   mock.patch.object(wcore, "_sglang_capture_mode", return_value=capture_mode),
                   mock.patch.object(wcore, "_sglang_autotune_dummy_run", return_value=autotune)]
+        if unsteered is not None:
+            self.p.append(mock.patch.object(wcore, "_sglang_unsteered_capture",
+                                            return_value=unsteered))
 
     def __enter__(self):
         for p in self.p:
@@ -423,6 +434,38 @@ class SiteBinding(unittest.TestCase):
         for cap, mode in ((True, False), (False, True)):
             with _patches(capturing=cap, capture_mode=mode, autotune=False):
                 self.assertTrue(site.edits_this_forward(x))
+            with _patches(capturing=cap, capture_mode=mode, autotune=False, unsteered=False):
+                self.assertTrue(site.edits_this_forward(x))
+
+    def test_a_capture_of_the_unsteered_set_records_no_edit(self):
+        """An engine that records a second graph set for the batches in which
+        no request is steered marks that capture, and its capture batch says
+        that nobody is steered: the site hands its stream on, in the stream
+        capture and in the warm-ups before it. The batch's own word comes
+        first: a steered batch is edited under the mark too. A capture
+        without the vector still refuses."""
+        owner, x = _Owner(), _rows(4)
+        site = self._site(owner)
+        for cap, mode in ((True, True), (False, True), (True, False)):
+            marked = _patches(capturing=cap, capture_mode=mode, autotune=False, unsteered=True)
+            owner._weightless_alpha_rows = bound(torch.zeros(4), steered=False)
+            with marked:
+                self.assertFalse(site.edits_this_forward(x))
+                self.assertIs(site(x), x)
+            # zeros that the batch calls steered (a capture of the set with the edit)
+            owner._weightless_alpha_rows = bound(torch.zeros(4), steered=True)
+            with marked:
+                self.assertTrue(site.edits_this_forward(x))
+            owner._weightless_alpha_rows = bound(ALPHAS[:4])
+            with marked:
+                got = site(x)
+            with eager():
+                self.assertTrue(torch.equal(bits(got), bits(site(x))))
+            self.assertFalse(torch.equal(bits(got), bits(x)))
+        owner._weightless_alpha_rows = wcore.AlphaRowsBinding()
+        with _patches(capturing=True, capture_mode=True, autotune=False, unsteered=True), \
+                self.assertRaisesRegex(wcore.SiteError, "capture reached this site without"):
+            site(x)
 
     def test_row_count_mismatch_fails_closed(self):
         owner, x = _Owner(), _rows(4)
@@ -688,6 +731,38 @@ class Codecs(unittest.TestCase):
             check.end()
             self.assertIs(out, upd.last)
 
+    def test_the_dsv41_row_in_an_unsteered_capture(self):
+        """Both DeepSeek-V4.1 wrappers in a capture of the engine's unsteered
+        set: the fold hands back SGLang's own HcState, its shortcut kept, and
+        the writer folds the attention write it was given. The same capture
+        without the mark records the edit."""
+        bb, layer = self._dsv41_layer()
+        check = wcore.FiredCheck([5])
+        site = wcore.make_site(self.owner, 5, kernel="torch", width=16, per_stream=True,
+                               check=check, row=A.ROW_NAME, hidden_slot=A.SITE,
+                               edit=A.HcEdit("mean"))
+        A.dsv41_hc_post(layer, site, layer_id=5, backbone=bb, row=ARCH[A.ROW_NAME])
+        wsite = wcore.make_site(self.owner, 6, kernel="torch", width=16, row=A.ROW_NAME,
+                                hidden_slot=A.WRITER_SITE)
+        A.dsv41_attn_writer(layer, wsite, layer_id=5, row_id=6, backbone=bb, row=ARCH[A.ROW_NAME])
+        upd, aupd = layer.ffn_boundary.declaration.update, layer.attn_boundary.declaration.update
+        R, y = self._streams()
+        # what the engine's capture batch of that set carries: zeros, nobody steered
+        check.binding = self.owner._weightless_alpha_rows = bound(torch.zeros(9), steered=False)
+        stock = type(aupd).post(aupd, y, T41.ReadState(R))
+        for unsteered in (True, False):
+            with _patches(capturing=True, capture_mode=True, autotune=False, unsteered=unsteered):
+                check.begin()
+                out = upd.post(y, T41.ReadState(R), next=layer.attn_hc)
+                check.end()
+                wrote = aupd.post(y, T41.ReadState(R))
+            self.assertEqual(check.fired, {5: 1})  # reached either way
+            self.assertIs(out is upd.last, unsteered)
+            self.assertIs(out.input is not None, unsteered)
+            self.assertIs(check.fired_at_capture[-1]["edited"], not unsteered)
+            # alpha 0 leaves the write's values alone either way
+            self.assertTrue(torch.equal(bits(wrote.streams), bits(stock.streams)))
+
     def test_the_dsv41_companion_writer(self):
         bb, layer = self._dsv41_layer()
         site = wcore.make_site(self.owner, 6, kernel="torch", width=16, row=A.ROW_NAME,
@@ -765,7 +840,7 @@ class CaptureGuard(unittest.TestCase):
             self.reached()
             return "out"
 
-    def _check(self, rows, capturing, capture_mode=False, fb=True):
+    def _check(self, rows, capturing, capture_mode=False, fb=True, steered=None, unsteered=None):
         check = wcore.FiredCheck([0])
         binding = wcore.AlphaRowsBinding()
         check.binding = binding
@@ -775,9 +850,10 @@ class CaptureGuard(unittest.TestCase):
         self.check, self.binding = check, binding
         kw = {}
         if fb:
-            kw["forward_batch"] = types.SimpleNamespace(glp_alpha_rows=rows,
-                                                        glp_any_steered=rows is not None)
-        with _patches(capturing=capturing, capture_mode=capture_mode, autotune=False):
+            kw["forward_batch"] = types.SimpleNamespace(
+                glp_alpha_rows=rows, glp_any_steered=rows is not None if steered is None else steered)
+        with _patches(capturing=capturing, capture_mode=capture_mode, autotune=False,
+                      unsteered=unsteered):
             return module.forward(**kw)
 
     def test_a_capture_without_rows_refuses_to_record(self):
@@ -791,7 +867,26 @@ class CaptureGuard(unittest.TestCase):
         cap = self.check.fired_at_capture[-1]
         self.assertEqual((cap["rows"], cap["per_request"], cap["stream_capturing"], cap["fired"]),
                          (4, True, True, 1))
+        self.assertIs(cap["edited"], True)
         self.assertNotIn("per_request_armed", cap)
+
+    def test_an_unsteered_capture_is_recorded_as_one(self):
+        """The record of a capture of the engine's unsteered set: every site
+        was reached and none edited. Without the vector it refuses like any
+        capture."""
+        out = self._check(rows=torch.zeros(4), capturing=True, capture_mode=True, steered=False,
+                          unsteered=True)
+        self.assertEqual(out, "out")
+        cap = self.check.fired_at_capture[-1]
+        self.assertEqual((cap["rows"], cap["stream_capturing"], cap["fired"], cap["expected"]),
+                         (4, True, 1, 1))
+        self.assertIs(cap["edited"], False)
+        # the same batch without the mark: a capture of the set with the edit
+        self._check(rows=torch.zeros(4), capturing=True, capture_mode=True, steered=False,
+                    unsteered=False)
+        self.assertIs(self.check.fired_at_capture[-1]["edited"], True)
+        with self.assertRaisesRegex(RuntimeError, "without the per-request alpha vector"):
+            self._check(rows=None, capturing=True, capture_mode=True, unsteered=True)
 
     def test_a_warm_up_in_capture_mode_is_not_a_capture(self):
         """SGLang runs a recapture's warm-up inside its capture mode but not
@@ -829,8 +924,11 @@ class _Engine:
             "sglang.srt.speculative.ragged_verify")
 
     def __init__(self, *, flag=True, glp=True, published=True, prefill="disabled",
-                 ragged="static", fields=FIELDS):
+                 ragged="static", fields=FIELDS, unsteered=()):
         self.armed = []
+        # ``unsteered``: which of the two names of an engine with an unsteered
+        # graph set this one has; its mark reads ``self.capturing_unsteered``.
+        self.declared, self.capturing_unsteered = [], False
         m = {k: types.ModuleType(k) for k in self.KEYS}
         for k in self.KEYS:  # the package attributes an import would set
             if "." in k:
@@ -840,6 +938,10 @@ class _Engine:
         ga.GLP_ALPHA_MAX = 4.0
         ga.mark_per_request_armed = lambda *, file_sha256, max_alpha=4.0: self.armed.append(
             file_sha256)
+        if "mark_unsteered_graphs_supported" in unsteered:
+            ga.mark_unsteered_graphs_supported = lambda: self.declared.append(len(self.armed))
+        if "capturing_unsteered_graph" in unsteered:
+            ga.capturing_unsteered_graph = lambda: self.capturing_unsteered
         serving = types.SimpleNamespace(glp_alpha_per_request=flag)
         graphs = types.SimpleNamespace(prefill=types.SimpleNamespace(backend=prefill))
         execs = types.SimpleNamespace(graph=types.SimpleNamespace(cuda_graph_config=graphs))
@@ -996,6 +1098,52 @@ class Install(InstallBase):
             m = json.load(f)
         self.assertEqual((m["per_request"], m["per_request_armed"]), (True, True))
 
+    def test_the_unsteered_graph_set_is_declared_to_an_engine_that_has_one(self):
+        """An engine that can capture its graphs a second time without the
+        edit has both names: the plugin declares its support once, before it
+        arms. With one name missing, or none (every engine before that
+        feature), nothing is declared and the install is today's."""
+        both = ("mark_unsteered_graphs_supported", "capturing_unsteered_graph")
+        for names, declares in ((both, True), (both[:1], False), (both[1:], False), ((), False)):
+            with self.subTest(names=names):
+                self.mode(True)
+                del self.lines[:]
+                run = self.runner()
+                with _Engine(flag=True, unsteered=names) as engine:
+                    rec = winstall.install_steering(run)
+                self.assertEqual(engine.armed, [rec["file_sha256"]])
+                # declared while still unarmed: 0 armings seen at that time
+                self.assertEqual(engine.declared, [0] if declares else [])
+                self.assertIs(rec["unsteered_graphs"], declares)
+                self.assertIs(rec["per_request_armed"], True)
+                self.assertIn("unsteered graph set: " + ("supported by this engine" if declares
+                                                         else "not in this engine"), self.lines[1])
+        self.mode(False, alpha="1.0")
+        with _Engine(flag=False, unsteered=both) as engine:
+            rec = winstall.install_steering(self.runner())
+        self.assertEqual(engine.declared, [])  # scalar mode has one graph set
+        self.assertNotIn("unsteered_graphs", rec)
+
+    def test_the_mark_is_read_from_the_engine(self):
+        """core._sglang_unsteered_capture: the engine's own flag, read at each
+        call; false on an engine without it, without an engine, and when the
+        flag cannot be read."""
+        with _Engine(unsteered=("capturing_unsteered_graph",)) as engine:
+            self.assertFalse(wcore._sglang_unsteered_capture())
+            engine.capturing_unsteered = True
+            self.assertTrue(wcore._sglang_unsteered_capture())
+            engine.capturing_unsteered = False
+            self.assertFalse(wcore._sglang_unsteered_capture())
+
+            def broken():
+                raise RuntimeError("no flag")
+            sys.modules["sglang.srt.glp_alpha"].capturing_unsteered_graph = broken
+            self.assertFalse(wcore._sglang_unsteered_capture())
+        with _Engine():
+            self.assertFalse(wcore._sglang_unsteered_capture())
+        with _Engine(glp=False):
+            self.assertFalse(wcore._sglang_unsteered_capture())
+
     def test_no_file_installs_nothing_and_arms_nothing(self):
         self.mode(True)
         os.environ.pop("WEIGHTLESS_STEER_PATH")
@@ -1143,6 +1291,41 @@ class InstalledForwards(InstallBase):
         self.assertEqual([(c["tokens"], c["rows"], c["per_request"], c["fired"])
                           for c in m["fired_at_capture"]],
                          [(1, 1, True, 3), (2, 2, True, 3), (4, 4, True, 3)])
+        self.assertEqual([c["edited"] for c in m["fired_at_capture"]], [True] * 3)
+
+    def test_an_unsteered_capture_runs_the_stock_model(self):
+        """The installed plugin through both captures an engine with an
+        unsteered graph set makes of one shape: the first records the edit
+        (zeros through it, the scalar install's bits at 0), the second, under
+        the engine's mark and a batch that says nobody is steered, runs the
+        stock model and records that it did not edit. The manifest tells the
+        two apart."""
+        os.environ["WEIGHTLESS_STEER_MANIFEST_DIR"] = self.tmp.name
+        run = self.install(unsteered=("mark_unsteered_graphs_supported",
+                                      "capturing_unsteered_graph"))
+        bb, x = run.model.model, torch.randn(4, 8, generator=torch.Generator().manual_seed(33))
+        stock = self.runner().model.model(x)
+        zeros = torch.zeros(4)
+        calls = []
+        real = wcore.steer_rows
+        with mock.patch.object(wcore, "steer_rows",
+                               side_effect=lambda *a, **k: calls.append(1) or real(*a, **k)):
+            with _patches(capturing=True, capture_mode=True, autotune=False, unsteered=False):
+                first = bb(x, forward_batch=types.SimpleNamespace(
+                    glp_alpha_rows=zeros, glp_any_steered=True, residual_stream=None))
+            edits = len(calls)
+            with _patches(capturing=True, capture_mode=True, autotune=False, unsteered=True):
+                second = bb(x, forward_batch=types.SimpleNamespace(
+                    glp_alpha_rows=zeros, glp_any_steered=False, residual_stream=None))
+        self.assertEqual(edits, 3)           # one edit a steered layer in the first
+        self.assertEqual(len(calls), edits)  # and none in the second
+        self.assertTrue(torch.equal(bits(second), bits(stock)))
+        self.assertTrue(torch.equal(bits(first), bits(stock)))  # rows at 0 pass the edit as they are
+        with open(run._weightless_steer_installed["manifest"]) as f:
+            m = json.load(f)
+        self.assertIs(m["unsteered_graphs"], True)
+        self.assertEqual([(c["tokens"], c["fired"], c["expected"], c["edited"])
+                          for c in m["fired_at_capture"]], [(4, 3, 3, True), (4, 3, 3, False)])
 
     def test_the_hy4_row(self):
         """The Hy4 row's [T, 4, W] streams in per-request mode, end to end:
@@ -1189,7 +1372,14 @@ class InstalledForwards(InstallBase):
             zero = run.model.model(input_embeds=x, forward_batch=_batch(torch.zeros(9)))
         same_as_scalar(self, got, ALPHAS, lambda a: self.install(
             alpha=f"{float(a)!r}", per_request=False, run=v41()).model.model(input_embeds=x))
-        self.assertTrue(torch.equal(bits(zero), bits(v41().model.model(input_embeds=x))))
+        stock = v41().model.model(input_embeds=x)
+        self.assertTrue(torch.equal(bits(zero), bits(stock)))
+        # a capture of the engine's unsteered graph set: the stock model again,
+        # every fold and every writer reached (the fired check passes)
+        with _patches(capturing=True, capture_mode=True, autotune=False, unsteered=True):
+            unsteered = run.model.model(input_embeds=x, forward_batch=_batch(torch.zeros(9)))
+        self.assertTrue(torch.equal(bits(unsteered), bits(stock)))
+        self.assertIs(run._weightless_steer_check.fired_at_capture[-1]["edited"], False)
 
 
 # ---------------------------------------------------------------- the engine itself
@@ -1233,6 +1423,11 @@ class EngineNames(unittest.TestCase):
                               [n.name for n in lp.body if isinstance(n, ast.FunctionDef)])
                 serving = _parse(tree, "srt/arg_groups/fields/serving.py")
                 self.assertIn("glp_alpha_per_request", ast.dump(serving))
+                # an engine with an unsteered graph set has both names, or neither
+                pair = {"mark_unsteered_graphs_supported", "capturing_unsteered_graph"}
+                self.assertIn(len(pair & set(fns)), (0, 2))
+                for name in pair & set(fns):
+                    self.assertEqual(len(fns[name].args.args) + len(fns[name].args.kwonlyargs), 0)
 
 
 def _engine_importable():

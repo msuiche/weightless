@@ -270,6 +270,27 @@ def prepare_per_request(runner, core, *, alpha_from="env"):
     return glp_alpha
 
 
+def declare_unsteered_graphs(glp_alpha) -> bool:
+    """Tell an engine that has an unsteered graph set that this plugin
+    supports it; returns whether the engine has one.
+
+    Such an engine (``sglang.srt.glp_alpha`` with
+    ``mark_unsteered_graphs_supported`` and ``capturing_unsteered_graph``)
+    captures each decode and verify graph a second time, with
+    ``capturing_unsteered_graph()`` true, and replays that graph for the
+    batches in which no request is steered, so that they pay nothing for the
+    edit. It does so only for a plugin that declares it leaves that capture
+    untouched. Both functions must be there: the declaration alone, without
+    the flag the sites read, would have the engine record the edit twice.
+    """
+    declare = getattr(glp_alpha, "mark_unsteered_graphs_supported", None)
+    flag = getattr(glp_alpha, "capturing_unsteered_graph", None)
+    if not (callable(declare) and callable(flag)):
+        return False
+    declare()
+    return True
+
+
 def refuse_scalar_lane_with_per_request_engine(per_request: bool) -> None:
     """A per-request engine must run a per-request plugin.
 
@@ -792,6 +813,13 @@ def install_steering(runner, *, source="env", path=None, alpha=None, layers=None
         # own), so a non-zero alpha is served and not refused. Refusing is
         # the engine's default until this call, which comes after every
         # check and every site.
+        #
+        # An engine that can also capture its decode and verify graphs
+        # without the edit, for the batches in which no request is steered,
+        # asks first whether the plugin leaves such a capture alone
+        # (core.AlphaRowsBinding.editing does). An engine without that
+        # second set has neither function, and nothing changes there.
+        rec["unsteered_graphs"] = declare_unsteered_graphs(glp_alpha)
         glp_alpha.mark_per_request_armed(file_sha256=sha)
         rec["per_request_armed"] = True
         if mdir:
@@ -800,6 +828,7 @@ def install_steering(runner, *, source="env", path=None, alpha=None, layers=None
             f"weightless per-request alpha armed (pp_rank={pp_rank} tp_rank={tp_rank}; "
             f"one value per token row from the engine's glp_alpha_rows, which bounds each "
             f"request's alpha to [0, {glp_alpha.GLP_ALPHA_MAX:g}] and keeps each non-zero "
-            f"alpha in its own prefix-cache namespace)"
+            f"alpha in its own prefix-cache namespace; unsteered graph set: "
+            f"{'supported by this engine' if rec['unsteered_graphs'] else 'not in this engine'})"
         )
     return rec
