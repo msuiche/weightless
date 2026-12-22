@@ -47,7 +47,7 @@ other.
 ## Recipe 1 — vLLM
 
 ```sh
-pip install ./vllm-plugin                       # from this repo
+pip install ./plugins/vllm                      # from this repo
 hf download msuiche/GLM-5.3-abliterated-cyber-GLP-77   # example vector
 export WEIGHTLESS_STEER_PATH=/path/to/GLM-5.3-abliterated-cyber-GLP-77-L1-77-a1.0.gguf
 python -m vllm.entrypoints.openai.api_server --model <base-checkpoint> \
@@ -71,7 +71,7 @@ reflects both. Env vars: `WEIGHTLESS_STEER_PATH` (the file),
 ## Recipe 2 — SGLang
 
 ```sh
-pip install ./vllm-plugin ./sglang-plugin     # the loader/gates are shared
+pip install ./plugins/vllm ./plugins/sglang   # the loader/gates are shared
 export WEIGHTLESS_STEER_PATH=/path/to/vector.gguf
 python -m sglang.launch_server --model-path <base-checkpoint> --port 30000
 ```
