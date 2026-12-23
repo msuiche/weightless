@@ -38,6 +38,7 @@ from .core import (AlphaRowsBinding, FiredCheck, LayerDiag, make_post_layer_hook
 logger = logging.getLogger(__name__)
 
 _STEER_ENV = ("WEIGHTLESS_STEER_PATH", "WEIGHTLESS_STEER_ALPHA", "WEIGHTLESS_STEER_LAYERS")
+MODEL_HINT_ENV = "WEIGHTLESS_STEER_MODEL_HINT"
 
 
 @contextlib.contextmanager
@@ -123,6 +124,32 @@ def _model_types(runner, backbone):
         if mt:
             out.add(str(mt))
     return out
+
+
+def declared_model_hint(row, types):
+    """The served model's own name, as the operator declares it in
+    WEIGHTLESS_STEER_MODEL_HINT, or None when unset.
+
+    Some files name one model in ``controlvector.model_hint`` (for example
+    ``dsv41-flash-1214``) instead of the model type the config carries
+    (``deepseek_v41``), so the model type alone cannot accept them. The
+    declaration adds exactly one more accepted hint, compared as is. It may
+    not be the model type or row hint of another architecture: it names this
+    model and cannot adopt another architecture's files."""
+    raw = os.environ.get(MODEL_HINT_ENV, "")
+    name = raw.strip()
+    if not name:
+        return None
+    if "," in name or any(c.isspace() for c in name):
+        raise RuntimeError(f"weightless: {MODEL_HINT_ENV}={raw!r} must be one model name "
+                           f"(no comma, no space). Refusing.")
+    own = set(types) | set(row.hint)
+    others = {h for r in ARCH.values() for h in r.hint} - own
+    if name in others:
+        raise RuntimeError(
+            f"weightless: {MODEL_HINT_ENV}={name!r} is the model hint of another "
+            f"architecture; this model is {sorted(own)}. Refusing.")
+    return name
 
 
 def _sha256(path):
@@ -591,10 +618,13 @@ def install_steering(runner, *, source="env", path=None, alpha=None, layers=None
 
     hint = meta.get("controlvector.model_hint")
     types = _model_types(runner, backbone)
-    if hint and (types or row.hint) and hint not in types and hint not in row.hint:
+    declared = declared_model_hint(row, types)
+    accepted = types | set(row.hint) | ({declared} if declared else set())
+    if hint and accepted and hint not in accepted:
         raise RuntimeError(
             f"weightless: {core.path} is for model_hint={hint!r} but this "
-            f"model is {sorted(types | set(row.hint))}. Refusing."
+            f"model is {sorted(accepted)}. If the file was made for this model under "
+            f"its own name, declare that name in {MODEL_HINT_ENV}. Refusing."
         )
 
     start, end = int(backbone.start_layer), int(backbone.end_layer)
@@ -764,6 +794,7 @@ def install_steering(runner, *, source="env", path=None, alpha=None, layers=None
         "hook_point": file_hook,
         "model_types": sorted(types),
         "model_hint": hint,
+        "model_hint_declared": declared,
         "buffer_device": str(dev),
         "diag": diag.path if diag is not None else None,
         "kernel": kernel,

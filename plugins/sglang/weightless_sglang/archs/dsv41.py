@@ -379,11 +379,17 @@ def dsv41_preflight(*, runner, backbone, meta, path, row, row_name):
                 f"weightless: {path} is a spec_version 3 fold-site file, whose edit is defined on "
                 f"the mean over the copies broadcast to every copy ({COPIES_ENV}=mean); "
                 f"{COPIES_ENV}={mode!r} would apply another edit. Refusing.")
-    if hint and hint != MODEL_TYPE and hint.startswith("deepseek_v4"):
-        raise RuntimeError(
-            f"weightless: {path} is a DeepSeek-V4 file (model_hint={hint!r}); the "
-            f"{row_name} row serves DeepSeek-V4.1 (model_hint {MODEL_TYPE!r}) files only. "
-            f"Refusing.")
+    # A deepseek_v41 hint is a V4.1 name, as dsv4.py reads it (for example a
+    # model's own deepseek_v41-flash-1214): the model_hint check in
+    # install_steering judges it. The name declared in
+    # WEIGHTLESS_STEER_MODEL_HINT is not refused here either.
+    if hint.startswith("deepseek_v4") and not hint.startswith(MODEL_TYPE):
+        from ..install import declared_model_hint  # install.py imports this module
+        if hint != declared_model_hint(row, seen):
+            raise RuntimeError(
+                f"weightless: {path} is a DeepSeek-V4 file (model_hint={hint!r}); the "
+                f"{row_name} row serves DeepSeek-V4.1 (model_hint {MODEL_TYPE!r}) files only. "
+                f"Refusing.")
     if getattr(backbone, "decoder_replay_tail", None) is not None:
         raise RuntimeError(f"weightless: {row_name}: {_TAIL}")
     copies_mode()  # a bad WEIGHTLESS_STEER_HC_COPIES fails here, before anything is hooked
