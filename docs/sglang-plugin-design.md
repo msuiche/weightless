@@ -147,6 +147,8 @@ class names the backbone path, the exact decoder-layer class names (never
 the execution ids, whether TP > 1 is allowed and the accepted `model_hint`
 values. `install_steering` is generic.
 
+A GLP file made for one specific model can carry that model's own name as its `model_hint`. The operator declares that name with `WEIGHTLESS_STEER_MODEL_HINT`, and the plugin then accepts it besides the row's values; any other hint is still refused at boot (`plugins/sglang/README.md`).
+
 | row | install kind | site | why this kind |
 |---|---|---|---|
 | Qwen3.8-27B | hook | `(hidden, residual)`: `hidden + residual` | the loop calls `layer(...)` and the stream exists between layers |
