@@ -7,6 +7,17 @@ live in `BENCHMARK.md`; this file tracks what shipped.
 ## 2026-12-21 (SGLang plugin)
 
 ### Added
+- **SGLang plugin: per-request alpha on stock SGLang**
+  (`WEIGHTLESS_STEER_PER_REQUEST=1`, `plugins/sglang/`): each request
+  carries its own strength as `custom_params.glp_alpha` (OpenAI chat and
+  completions routes, `/generate`), in [0, 4.00] by 0.01. The plugin does the
+  engine's part through SGLang's plugin hooks (`request_alpha.py`): the
+  value and a prefix-cache namespace per strength at request admission, the
+  per-token rows at `ForwardBatch.init_new`, and a static buffer for decode
+  CUDA graphs filled before each replay. Pipeline parallelism and
+  `--enable-mixed-chunk` are refused. In scalar mode a request that carries
+  `glp_alpha` is refused instead of being served at the launch alpha. An
+  SGLang build with its own per-request support is still used as before.
 - **`WEIGHTLESS_STEER_MODEL_HINT`** (`plugins/sglang/`): the operator can
   declare the served model's own name, so that a GLP file whose
   `controlvector.model_hint` names one model (for example `dsv41-flash-1214`)

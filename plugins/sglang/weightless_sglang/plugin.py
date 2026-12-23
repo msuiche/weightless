@@ -39,3 +39,11 @@ def register() -> None:
 
     HookRegistry.register(TARGET, _after_load_model, HookType.AFTER)
     logger.info("weightless-steer: AFTER hook registered on %s", TARGET)
+    # Per-request alpha (or, in scalar mode, the refusal of a request that
+    # asks for one) on an SGLang without its own support: request_alpha.py.
+    from .request_alpha import TARGETS, register_hooks
+
+    mode = register_hooks(HookRegistry, HookType)
+    if mode != "engine":
+        logger.info("weightless-steer: %s request hooks registered on %s", mode,
+                    ", ".join(TARGETS if mode == "per_request" else TARGETS[:1]))

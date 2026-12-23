@@ -88,7 +88,7 @@ the variable and also runs stock, so no log line means no steering.
 | `WEIGHTLESS_STEER_DIAG` | unset | `1`: eager-only per-layer statistics of the edit (use with `--disable-cuda-graph`) |
 | `WEIGHTLESS_STEER_DIAG_DIR` | the working directory | where the statistics go |
 | `WEIGHTLESS_STEER_HC_COPIES` | `mean` | DeepSeek-V4.1 only: how the edit lands on the 4 hyper-connection copies. `mean`: every copy gets the same subtraction, alpha times the mean's component along the direction (the mean is projected, the copy differences stay). `each`: every copy is projected on its own (its mean is projected too). See Architectures |
-| `WEIGHTLESS_STEER_PER_REQUEST` | `0` | `1`: one strength per request instead of the scalar above. Needs an SGLang build that carries per-request GLP alpha (upstream SGLang does not), launched with `--glp-alpha-per-request`; `WEIGHTLESS_STEER_ALPHA` must be `0` (the engine's per-row vector is the only strength). See Per-request alpha |
+| `WEIGHTLESS_STEER_PER_REQUEST` | `0` | `1`: one strength per request instead of the scalar above, from each request's `custom_params.glp_alpha`; `WEIGHTLESS_STEER_ALPHA` must be `0` (the per-row vector is the only strength). See Per-request alpha |
 
 `SGLANG_PLUGINS` is SGLang's own optional allowlist; if you set it, include
 `weightless_steer`.
@@ -96,13 +96,25 @@ the variable and also runs stock, so no log line means no steering.
 ## Per-request alpha
 
 With `WEIGHTLESS_STEER_PER_REQUEST=1` the strength is data, one value per
-token row, instead of the scalar `WEIGHTLESS_STEER_ALPHA`. It needs an SGLang
-build that carries per-request GLP alpha, which upstream SGLang does not: the
-`sglang.srt.glp_alpha` module, the `--glp-alpha-per-request` server flag, and
-two `ForwardBatch` fields on every forward, `glp_alpha_rows` (float32, one
-value per token row, in `batch.reqs` order) and `glp_any_steered` (whether
-any row of the forward is steered). The wrapper on the backbone's forward
-binds them for that forward, and every site passes the row vector to the
+token row, instead of the scalar `WEIGHTLESS_STEER_ALPHA`.
+
+On stock SGLang, launch with the file, alpha 0 and prefill CUDA graphs off, and let each request carry its own strength in `custom_params`:
+
+```bash
+export WEIGHTLESS_STEER_PATH=<vector.gguf> WEIGHTLESS_STEER_ALPHA=0 WEIGHTLESS_STEER_PER_REQUEST=1
+python -m sglang.launch_server --model-path <model> --disable-prefill-cuda-graph ...
+```
+
+```json
+{"model": "...", "messages": [...], "custom_params": {"glp_alpha": 1.0}}
+```
+
+`glp_alpha` is a number in [0, 4.00] with at most two decimals; absent or `0` is the unsteered request. It is read on the routes that take `custom_params`: `/v1/chat/completions`, `/v1/completions` and `sampling_params.custom_params` on `/generate` (SGLang's Messages route has no such field). A bad value finishes the request with a 400. Each non-zero alpha gets its own prefix-cache namespace (`extra_key`), so KV computed under one strength is never reused under another. The plugin does the engine's part itself through SGLang's plugin hooks (`weightless_sglang/request_alpha.py`): the request's value at `Scheduler._create_generation_req`, the forward's per-token rows at `ForwardBatch.init_new`, and a static buffer that every decode CUDA-graph capture reads, filled before each replay at `DecodeCudaGraphRunner.load_batch`. A missing hook target stops the boot. Pipeline parallelism, `--enable-mixed-chunk`, and a steered request with a LoRA adapter are refused. A forward whose token rows cannot be matched to its requests runs unsteered, and its steered requests finish with an error rather than at a strength they did not ask for; their KV is not put in the prefix cache. In scalar mode the plugin refuses a request that carries `glp_alpha`, since the server steers every request at its launch alpha.
+
+An SGLang build that carries per-request GLP alpha itself (the `sglang.srt.glp_alpha` module and the `--glp-alpha-per-request` server flag) is used instead when present, and the hooks above are not registered. It puts two `ForwardBatch` fields on every forward, `glp_alpha_rows` (float32, one value per token row, in `batch.reqs` order) and `glp_any_steered` (whether any row of the forward is steered).
+
+Either way, the wrapper on the backbone's forward binds the rows for that
+forward, and every site passes the row vector to the
 edit (a per-stream site without its own edit gives each token's value to
 each of its streams). The kernels read `alpha[row]` / `alpha[token]`.
 
@@ -157,10 +169,11 @@ What the plugin does in this mode:
   they went in. Scalar mode never compiles or checks that lane.
 
 Each rank arms itself: once its sites are installed it tells the engine
-(`sglang.srt.glp_alpha.mark_per_request_armed`), which refuses a non-zero
+(`sglang.srt.glp_alpha.mark_per_request_armed`, or the plugin's own
+admission hook on stock SGLang), which refuses a non-zero
 alpha in that process until then, and logs `weightless per-request alpha
 armed (...)`. The boot line says `per_request=1`; the manifest records
-`per_request`, `per_request_armed` (true once the engine was told) and, per
+`per_request`, `per_request_armed` (true once the engine was told), `per_request_source` (`custom_params` for the plugin's own hooks, `engine` for a build with its own support) and, per
 capture, `fired_at_capture[].per_request` and `fired_at_capture[].rows` (the
 vector's length). A speculative-decoding draft model stays stock, as in
 scalar mode.
@@ -171,7 +184,7 @@ unset), with prefill CUDA graphs on (SGLang turns them on by default on
 CUDA: launch with `--disable-prefill-cuda-graph` unless your configuration
 already resolves them off), with `SGLANG_RAGGED_VERIFY_MODE` other than
 `static`, with `WEIGHTLESS_STEER_DIAG=1`, without the engine's
-`--glp-alpha-per-request`, on an SGLang whose `ForwardBatch` does not declare
+`--glp-alpha-per-request` (on a build that has it), on such a build whose `ForwardBatch` does not declare
 the two fields, or on a rank that holds no backbone (it could not arm while
 the others do); and a scalar plugin on an engine that carries rows (it would
 steer every request at the scalar alpha while the client asked for Off).
@@ -365,7 +378,7 @@ SGLang package folders for the structure tests, os.pathsep separated). The
 tests that run SGLang's own code need SGLang in the environment; the
 GLM-5.3-Flash and Qwen3.8-27B ones build the real model classes from the two
 config files (`tests/test_archs/sglang_tiny.py`) and run on either SGLang
-layout. Every skip names what is missing. The suite has 571 tests (481
+layout. Every skip names what is missing. The suite has 596 tests (571 before the per-request hooks for stock SGLang, whose own are `tests/test_request_alpha.py`; 481
 before per-request alpha, whose own are `tests/test_per_request.py` and
 `tests/test_archs/test_per_request_tiny.py`; 407
 before the DeepSeek-V4.1 row, whose own are `tests/test_archs/test_dsv41.py`, `test_dsv41_stages.py`

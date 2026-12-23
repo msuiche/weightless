@@ -909,6 +909,13 @@ class CaptureGuard(unittest.TestCase):
 # ---------------------------------------------------------------- install
 
 
+class _FinishAbort:
+    """Stands in for SGLang's FINISH_ABORT(message, status_code, err_type)."""
+
+    def __init__(self, message=None, status_code=None, err_type=None):
+        self.message, self.status_code, self.err_type = message, status_code, err_type
+
+
 class _Engine:
     """A stand-in for what per-request mode reads from SGLang, put in
     sys.modules for one test and taken out again key by key: the
@@ -916,15 +923,19 @@ class _Engine:
     context and its serving config (``--glp-alpha-per-request``), the
     resolved prefill CUDA-graph backend, the ragged verify mode and the
     ForwardBatch fields. ``glp=False`` is an SGLang without the module,
-    ``published=False`` a process where no engine published its config."""
+    ``published=False`` a process where no engine published its config.
+    For the plugin's own per-request hooks (test_request_alpha.py) it also
+    carries the schedule config (``schedule``) and SGLang's FINISH_ABORT."""
 
     KEYS = ("sglang", "sglang.srt", "sglang.srt.glp_alpha", "sglang.srt.runtime_context",
             "sglang.srt.model_executor", "sglang.srt.model_executor.cuda_graph_config",
             "sglang.srt.model_executor.forward_batch_info", "sglang.srt.speculative",
-            "sglang.srt.speculative.ragged_verify")
+            "sglang.srt.speculative.ragged_verify", "sglang.srt.managers",
+            "sglang.srt.managers.schedule_batch")
 
     def __init__(self, *, flag=True, glp=True, published=True, prefill="disabled",
-                 ragged="static", fields=FIELDS, unsteered=()):
+                 ragged="static", fields=FIELDS, unsteered=(),
+                 schedule=types.SimpleNamespace(enable_mixed_chunk=False)):
         self.armed = []
         # ``unsteered``: which of the two names of an engine with an unsteered
         # graph set this one has; its mark reads ``self.capturing_unsteered``.
@@ -956,6 +967,8 @@ class _Engine:
         rc.get_context = lambda: types.SimpleNamespace(
             is_config_namespace_published=lambda name: published)
         rc.get_serving, rc.get_exec = bag(serving), bag(execs)
+        rc.get_schedule = bag(schedule)
+        m["sglang.srt.managers.schedule_batch"].FINISH_ABORT = _FinishAbort
         cg = m["sglang.srt.model_executor.cuda_graph_config"]
         cg.Backend = types.SimpleNamespace(DISABLED="disabled", BREAKABLE="breakable")
         cg.default_cuda_graph_config = lambda: graphs
