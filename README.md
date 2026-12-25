@@ -15,6 +15,10 @@ GLM-5.3 743B Int4-Int8Mix on 4x DGX Spark (TP=4, tonyd2wild's recipe).
 The method and the measurements behind it are in the original write-up:
 [Abliteration without redistributing the model](https://www.msuiche.com/posts/autoresearch-abliteration-without-redistributing-the-model/).
 
+**[Read Model Internals](https://book.weightle.ss/)** — Matt Suiche’s free
+interactive book follows a token from checkpoint to execution and shows how
+Weightless uses GLP to steer activations at runtime.
+
 The live DSV4 stack is the Anemll image (`ghcr.io/anemll/dspark-vllm-gx10:0.1.1`,
 vLLM 0.25.2) driven by the MiaAI 2x recipe, with our state on top vendored in
 `lanes/anemll/`; the Qwen lane (stock vLLM 0.27 image, GGUF or LoRA steering)
