@@ -739,7 +739,7 @@ def load_glp_vector(path: str,
                 for j in range(k)])
             b = torch.stack([
                 _finite_tensor(path, f"gate.b.{L}.{j}", gb_raw[L][j])
-                for j in range(k)])
+                for j in range(k)]).reshape(k)
             if w.shape[1] != width or b.numel() != k:
                 raise ValueError(
                     f"{path}: layer {L}: gate width/shape does not match")

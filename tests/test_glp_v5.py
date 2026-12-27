@@ -132,6 +132,15 @@ class V5ReaderTests(unittest.TestCase):
         self.assertEqual(tuple(v.basis_v[0].shape), (2, 2))
         self.assertEqual(tuple(v.basis_mix[0].shape), (2,))
 
+    def test_rank2_gate_bias_is_a_vector(self):
+        meta = _meta("basis", [0], **{
+            "glp.rank": 2, "glp.orthonormal": "true",
+            "glp.gate": "linear", "glp.gate.activation": "sigmoid"})
+        t = _basis_tensors(0, [[1, 0, 0], [0, 1, 0]], [3, -1], [0, 0])
+        t.update(_gate_tensors(0, [[1, 0, 0], [0, 1, 0]], [0.0, 0.0]))
+        v = glp.load_vector(self.write(meta, t))
+        self.assertEqual(tuple(v.gate_b[0].shape), (2,))
+
     def test_reader_fail_closed_table(self):
         base = _meta("set", [0])
         t = {"direction.0": (np.asarray([1.0, 0.0], dtype=np.float32), 0),
@@ -233,6 +242,16 @@ class V5ApplyTests(unittest.TestCase):
         with glp.apply_glp(self.model, p, alpha=1.0):
             second = self.model(first.unsqueeze(0))[0]
         self.assertTrue(torch.allclose(first, second, atol=1e-5))
+
+    def test_rank2_gate_applies_without_broadcast_error(self):
+        meta = _meta("basis", [0], **{
+            "glp.rank": 2, "glp.orthonormal": "true",
+            "glp.gate": "linear", "glp.gate.activation": "sigmoid"})
+        t = _basis_tensors(0, [[1, 0, 0], [0, 1, 0]],
+                           [3, -1], [0, 0], mix=[1, 0])
+        t.update(_gate_tensors(0, [[1, 0, 0], [0, 1, 0]], [0.0, 0.0]))
+        got = self.run_arm(meta, t, [1.0, 2.0, 3.0], 1.0)
+        self.assertTrue(torch.isfinite(got).all())
 
     def test_basis_mix_table(self):
         meta = _meta("basis", [0], **{"glp.rank": 2,
