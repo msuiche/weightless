@@ -4,6 +4,25 @@ Date-based sections — the repo has no versioned releases yet; captain-vector
 carries its own version numbers. Newest first. Steering-effectiveness numbers
 live in `BENCHMARK.md`; this file tracks what shipped.
 
+## 2026-12-27
+
+### Spec v5: apply scope (`decode_only`) & L2 norm preservation (`@mrexodia`)
+- **`glp.apply_scope`** (`all` | `decode_only`, default `all`) — defines the
+  exact `steer_from_pos = T − 1` token boundary across generation, chunked
+  prefills (`eff_row0 = max(0, steer_from_pos − pos_before)`), and
+  teacher-forced logprobs so prompt positions `0..T−2` stay bitwise untouched
+  while `T − 1` (producing the first generated token's logits) and all decode
+  tokens are steered.
+- **`glp.preserve_norm`** (`bool`, default `false`, valid only with
+  `glp.mode = project`) — restores pre-edit L2 norm `h_out = h' * (‖h‖_2 / ‖h'‖_2)`
+  in FP32/FP64 over the scope matching `glp.stream_convention` whenever at
+  least one direction fires, with strict guards against zero-edit 1-ULP noise
+  and near-zero norm collapse (`<= 1e-6`).
+- **Conformance items 16–18 & `spec_version = 5`:** fail-closed enforcement
+  (`spec_version >= 5` whenever either native key is present, conflict errors
+  against legacy `controlvector.*` transition aliases, and KV prefix-cache
+  salting of `glp.apply_scope` and `glp.preserve_norm`).
+
 ## 2026-12-21 (SGLang plugin)
 
 ### Added
