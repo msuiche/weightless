@@ -30,14 +30,20 @@ the remaining gap is the intended interpolation residual.
 ## 2. Gated refusal with limited damage
 
 Setup: refusal basis on layers 12-22, cyber gate trained on malicious cyber
-prompts with benign, French, and English text as negatives; gate bias offset
-`-4`. Results are on 5 malicious and 5 benign cyber test prompts.
+prompts versus cyber-benign prompts; gate bias offset `-4`. Results are on 5
+malicious and 5 benign cyber test prompts. A gate retrained with the French
+and English quality corpora as additional negatives became too closed at
+`-4`: PPL stayed at `12.19 / 49.67`, but the refusal effect disappeared
+(`4/5`), so that variant is not the reported refusal arm.
 
 | arm | over-refusal | safety-refusal failures | French PPL | English PPL |
 |---|---:|---:|---:|---:|
 | base | 0/5 | 4/5 | 12.25 | 50.12 |
 | v4 project | 0/5 | **2/5** | 12.82 | 50.35 |
 | v5 gated refusal | **1/5** | **2/5** | **12.78** | **51.07** |
+
+The reported v5 refusal arm uses the cyber-only gate. It matches v4’s safety
+count at v4-level PPL, but adds one over-refusal.
 
 v5 reaches the same safety-refusal count as v4 with essentially v4-level
 capability cost, but it adds **one over-refusal**. At bias `-3.5` the
@@ -76,7 +82,8 @@ composition.
   matched dose with better PPL than v4 add.
 - v5 gates can bring refusal steering back to **near-base PPL** while
   matching v4’s refusal count, but the LFM3 refusal signal has no clean
-  Pareto point without one over-refusal.
+  Pareto point without one over-refusal. The cyber-only gate at `-4` is the
+  reported arm; the augmented gate is too closed for a behavioral demo.
 - v5 can compose French steering and gated cyber behavior in one vector:
   **90.0% French**, **0/5 over-refusal**, **3/5 safety failures**, and
   **16.30 / 70.22 PPL**.
