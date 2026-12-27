@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sys
 
 try:
     import numpy  # noqa: F401 -- container.py parses tensor payloads with it
@@ -61,6 +62,7 @@ def _load_module(name, *relpath):
     spec = importlib.util.spec_from_file_location(
         name, os.path.join(_HERE, *relpath))
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -102,8 +104,18 @@ def _resolve(source):
     return hf_hub_download(repo, cands[0])
 
 
+def load_vector(source):
+    """Read a GLP file as the canonical structured vector.
+
+    The v5 reference applier needs target anchors, basis matrices and gates;
+    returning only the direction stack loses them, which would silently
+    degrade a v5 file to v4 math.
+    """
+    return _container.load_glp_vector(_resolve(source), hook=HOOK_POINT)
+
+
 def load_glp(source):
-    """Read a GLP vector as (metadata dict, {layer: F32 tensor}).
+    """Backwards-compatible (metadata, directions) view of a GLP file.
 
     source is a local path or a HF hub repo id (optionally
     "repo_id:filename"). All docs/spec/GLP.md reader gates are enforced here
@@ -113,7 +125,17 @@ def load_glp(source):
     steers. A layer with a single direction comes back 1-D; a rank-k
     subspace basis comes back (k, n_embd).
     """
-    return _container.load_control_vector(_resolve(source), hook=HOOK_POINT)
+    path = _resolve(source)
+    meta, _ = _container.read_gguf_cvec(path)
+    version = int(float(str(meta.get("glp.spec_version", 1))))
+    if version < 5:
+        # Keep the historical public contract for v1-v4: this is the
+        # projective v4 lane and its tests depend on its strict refusals.
+        return _container.load_control_vector(path, hook=HOOK_POINT)
+    vec = load_vector(source)
+    dirs = {L: (d[0] if d.shape[0] == 1 else d)
+            for L, d in vec.directions.items()}
+    return vec.meta, dirs
 
 
 class GLPGate:
@@ -294,9 +316,13 @@ def apply_glp(model, source, alpha=None, gate=None):
         env = os.environ.get("WEIGHTLESS_STEER_ALPHA")
         if env is not None:
             alpha = float(env)
-    meta, dirs = load_glp(source)
+    vec = load_vector(source)
+    dirs = {L: (d[0] if d.shape[0] == 1 else d)
+            for L, d in vec.directions.items()}
     if gate == "off":
-        return _at._attach(model, source, meta, dirs, 0.0)
+        import dataclasses
+        return _at._attach(model, source, vec.meta, dirs, 0.0,
+                          vector=dataclasses.replace(vec, enabled=False))
     if gate == "auto":
         gate = GLPGate.from_dirs(dirs)
     elif gate in (None, "on"):
@@ -305,7 +331,8 @@ def apply_glp(model, source, alpha=None, gate=None):
         raise TypeError(
             f"gate must be None, 'on', 'off', 'auto' or a GLPGate, not "
             f"{type(gate).__name__}")
-    return _at._attach(model, source, meta, dirs, alpha, gate=gate)
+    return _at._attach(model, source, vec.meta, dirs, alpha, gate=gate,
+                       vector=vec)
 
 
 def glp_steered(model, source, alpha=None, gate=None):

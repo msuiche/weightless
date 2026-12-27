@@ -27,9 +27,12 @@ instead of editing the wrong stream.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
 import re
 import struct
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -321,3 +324,447 @@ def load_control_vector(
         len(out), next(iter(widths)), k, sorted(out),
     )
     return meta, out
+# ---------------------------------------------------------------------------
+# v5 reference reader
+# ---------------------------------------------------------------------------
+_V5_TARGET_RE = re.compile(r"target\.(pos|neg)\.(\d+)(?:\.(\d+))?")
+_V5_BASIS_Q_RE = re.compile(r"basis\.Q\.(\d+)\.(\d+)")
+_V5_BASIS_V_RE = re.compile(r"basis\.V\.(\d+)")
+_V5_BASIS_MIX_RE = re.compile(r"basis\.mix\.(\d+)")
+_V5_BASIS_TARGET_RE = re.compile(
+    r"basis\.target\.(pos|neg)\.(\d+)")
+_V5_GATE_W_RE = re.compile(r"gate\.w\.(\d+)(?:\.(\d+))?")
+_V5_GATE_B_RE = re.compile(r"gate\.b\.(\d+)(?:\.(\d+))?")
+
+_V5_KEYS = frozenset({
+    "glp.enabled", "glp.gate", "glp.gate.activation",
+})
+
+
+@dataclass
+class GLPVector:
+    """One fully validated GLP file.
+
+    directions values are always ``(k, H)`` tensors.  For ``basis`` they are
+    ``basis.Q``; for ``set``/``project``/``add`` they are the direction stack.
+    ``targets_pos``/``targets_neg`` are ``(k,)`` for ``set`` and ``basis``.
+    ``basis_v`` is ``(k, k)``, ``basis_mix`` is ``(k,)``.
+    """
+    meta: dict
+    mode: str
+    enabled: bool
+    directions: dict[int, torch.Tensor]
+    targets_pos: dict[int, torch.Tensor] | None = None
+    targets_neg: dict[int, torch.Tensor] | None = None
+    basis_v: dict[int, torch.Tensor] | None = None
+    basis_mix: dict[int, torch.Tensor] | None = None
+    gate_w: dict[int, torch.Tensor] | None = None
+    gate_b: dict[int, torch.Tensor] | None = None
+    gate_activation: str = "identity"
+    version: int = 5
+
+    @property
+    def rank(self) -> int:
+        first = next(iter(self.directions.values()))
+        return int(first.shape[0])
+
+    def alphas(self, layer: int, alpha=None) -> torch.Tensor:
+        """Effective per-direction strength at ``layer``.
+
+        ``project``/``add`` keep the v1-v4 alpha model (alpha_default,
+        dir_scales, layer_scales).  ``set``/``basis`` use the v5 rule: one
+        scalar alpha, broadcast to every direction, and no scale keys.
+        """
+        if self.mode in ("set", "basis"):
+            base = (self.meta.get("glp.alpha_default", 1.0)
+                    if alpha is None else alpha)
+            if isinstance(base, (list, tuple, torch.Tensor)):
+                vals = torch.as_tensor(base, dtype=torch.float32).reshape(-1)
+                if vals.numel() != self.rank:
+                    raise ValueError(
+                        f"alpha has {vals.numel()} entries, rank is {self.rank}")
+            else:
+                vals = torch.full((self.rank,), float(base),
+                                  dtype=torch.float32)
+            if not torch.isfinite(vals).all():
+                raise ValueError("alpha is not finite")
+            if float(vals.abs().max()) > 1.0 + 1e-6:
+                raise ValueError(
+                    "v5 set/basis alpha must be in [-1, 1]; use "
+                    "glp.enabled=false for a no-op")
+            return vals
+        base = float(alpha if alpha is not None
+                     else self.meta.get("glp.alpha_default", 1.0))
+        raw = self.meta.get("glp.dir_scales")
+        scales = ([float(x) for x in raw.split(",")] if raw
+                  else [1.0] * self.rank)
+        if len(scales) != self.rank:
+            raise ValueError("glp.dir_scales does not match glp.rank")
+        raw = self.meta.get("glp.layer_scales")
+        lm = 1.0
+        if raw:
+            for pair in raw.split(","):
+                L, _, m = pair.partition(":")
+                if int(L) == layer:
+                    lm = float(m)
+        return torch.tensor([base * s * lm for s in scales],
+                            dtype=torch.float32)
+
+
+def _bool_meta(meta: dict, key: str, default: bool) -> bool:
+    v = meta.get(key)
+    if v is None or v == "":
+        return default
+    if isinstance(v, bool):
+        return v
+    s = str(v).strip().lower()
+    if s in ("true", "1", "yes"):
+        return True
+    if s in ("false", "0", "no"):
+        return False
+    raise ValueError(f"{key}={v!r} is not a boolean")
+
+
+def _finite_tensor(path: str, name: str, arr: np.ndarray) -> torch.Tensor:
+    a = np.asarray(arr, dtype=np.float32).reshape(-1)
+    if not np.isfinite(a).all():
+        raise ValueError(f"{path}: {name} must be finite (NaN/Inf is fatal)")
+    if a.size == 0:
+        raise ValueError(f"{path}: {name} is empty")
+    return torch.from_numpy(a.copy())
+
+
+def _v5_group_tensors(path: str, tensors: dict[str, np.ndarray]):
+    directions: dict[int, dict[int, np.ndarray]] = {}
+    basis_q: dict[int, dict[int, np.ndarray]] = {}
+    basis_v: dict[int, np.ndarray] = {}
+    basis_mix: dict[int, np.ndarray] = {}
+    basis_tp: dict[int, np.ndarray] = {}
+    basis_tn: dict[int, np.ndarray] = {}
+    target_p: dict[int, dict[int, np.ndarray]] = {}
+    target_n: dict[int, dict[int, np.ndarray]] = {}
+    gate_w: dict[int, dict[int, np.ndarray]] = {}
+    gate_b: dict[int, dict[int, np.ndarray]] = {}
+
+    for name, arr in tensors.items():
+        m = _DIRECTION_RE.fullmatch(name)
+        if m:
+            L, j = int(m.group(1)), int(m.group(2) or 0)
+            directions.setdefault(L, {})[j] = arr
+            continue
+        m = _V5_TARGET_RE.fullmatch(name)
+        if m:
+            kind, L, j = m.group(1), int(m.group(2)), int(m.group(3) or 0)
+            (target_p if kind == "pos" else target_n).setdefault(L, {})[j] = arr
+            continue
+        m = _V5_BASIS_Q_RE.fullmatch(name)
+        if m:
+            L, j = int(m.group(1)), int(m.group(2))
+            basis_q.setdefault(L, {})[j] = arr
+            continue
+        m = _V5_BASIS_V_RE.fullmatch(name)
+        if m:
+            basis_v[int(m.group(1))] = arr
+            continue
+        m = _V5_BASIS_MIX_RE.fullmatch(name)
+        if m:
+            basis_mix[int(m.group(1))] = arr
+            continue
+        m = _V5_BASIS_TARGET_RE.fullmatch(name)
+        if m:
+            kind, L = m.group(1), int(m.group(2))
+            (basis_tp if kind == "pos" else basis_tn)[L] = arr
+            continue
+        m = _V5_GATE_W_RE.fullmatch(name)
+        if m:
+            L, j = int(m.group(1)), int(m.group(2) or 0)
+            gate_w.setdefault(L, {})[j] = arr
+            continue
+        m = _V5_GATE_B_RE.fullmatch(name)
+        if m:
+            L, j = int(m.group(1)), int(m.group(2) or 0)
+            gate_b.setdefault(L, {})[j] = arr
+            continue
+        if name.startswith(("direction.", "target.", "basis.", "gate.",
+                            "probe.")):
+            raise ValueError(f"{path}: unexpected GLP tensor {name!r}")
+    return (directions, basis_q, basis_v, basis_mix, basis_tp, basis_tn,
+            target_p, target_n, gate_w, gate_b)
+
+
+def _v5_orthonormal(path: str, layer: int, q: torch.Tensor) -> None:
+    k = q.shape[0]
+    off = q @ q.T - torch.eye(k, dtype=q.dtype)
+    worst = float(off.abs().max())
+    if worst > 1e-3:
+        raise ValueError(
+            f"{path}: layer {layer}: basis is not orthonormal "
+            f"(max |Q^T Q - I| {worst:.2e}) -- refusing")
+
+
+def _v5_alpha_default(meta: dict, mode: str) -> float:
+    v = float(meta.get("glp.alpha_default", 1.0))
+    if not math.isfinite(v):
+        raise ValueError("glp.alpha_default must be finite")
+    if mode in ("set", "basis") and abs(v) > 1.0 + 1e-6:
+        raise ValueError(
+            "v5 set/basis glp.alpha_default must be in [-1, 1]")
+    return v
+
+
+def _v5_canonical_hash(tensors: dict[str, np.ndarray]) -> str:
+    """v5 grouped canonical order from docs/spec/GLP.md *Hashing*."""
+    def parse(name: str):
+        if name.startswith("basis."):
+            m = re.fullmatch(r"basis\.(Q|V|mix|target\.pos|target\.neg)"
+                             r"\.(\d+)(?:\.(\d+))?", name)
+            if m is None:
+                return (9, 0, 0, name)
+            kind, L, j = m.group(1), int(m.group(2)), m.group(3)
+            return (3, L, int(j) if j is not None else -1, name)
+        for group, idx in (("direction", 0), ("probe", 1),
+                           ("target", 2), ("gate", 4)):
+            if name.startswith(group + "."):
+                m = re.fullmatch(
+                    rf"{group}\.(?:pos\.|neg\.|w\.|b\.)?(\d+)(?:\.(\d+))?",
+                    name)
+                if m is None:
+                    return (9, 0, 0, name)
+                return (idx, int(m.group(1)), int(m.group(2) or 0), name)
+        return (9, 0, 0, name)
+
+    h = hashlib.sha256()
+    for name in sorted(tensors, key=parse):
+        h.update(np.ascontiguousarray(
+            np.asarray(tensors[name], dtype="<f4")).tobytes())
+    return h.hexdigest()
+
+
+def load_glp_vector(path: str,
+                    hook: str = "residual_stream_post_layer") -> GLPVector:
+    """Load and validate a v1-v5 GLP file as a :class:`GLPVector`.
+
+    This is the canonical v5 reader used by the reference Transformers lane.
+    It is deliberately stricter than the legacy :func:`load_control_vector`:
+    v5 modes return targets, basis matrices and gates instead of only the
+    direction stack, so an applier cannot silently apply v4 math to a v5 file.
+    """
+    meta, tensors = read_gguf_cvec(path)
+    mode = meta.get("glp.mode")
+    if mode is None:
+        raise ValueError(
+            f"{path}: no glp.mode. Refusing to guess between add and project.")
+    version = _int_meta(meta, "glp.spec_version", 1)
+    if version < 1 or version > 5:
+        raise ValueError(
+            f"{path}: glp.spec_version={meta.get('glp.spec_version')!r} is "
+            f"not implemented by this reader (1..5 are)")
+
+    file_hook = meta.get("glp.hook_point")
+    if file_hook != hook:
+        raise ValueError(
+            f"{path}: glp.hook_point={file_hook!r} does not match this hook "
+            f"({hook}). Refusing to apply at the wrong site.")
+
+    present_keys = {k for k in meta if k in _V5_KEYS}
+    has_v5_tensors = any(
+        n.startswith(("target.", "basis.", "gate.")) for n in tensors)
+    if version < 5 and (mode in ("set", "basis") or present_keys
+                        or has_v5_tensors):
+        raise ValueError(
+            f"{path}: v5 keys/tensors require glp.spec_version 5 "
+            f"(file declares {version})")
+    if mode not in ("project", "add", "set", "basis"):
+        raise ValueError(f"{path}: glp.mode={mode!r} is not implemented")
+
+    enabled = _bool_meta(meta, "glp.enabled", True)
+    gate = str(meta.get("glp.gate", "none") or "none").lower()
+    if gate not in ("none", "linear"):
+        raise ValueError(f"{path}: glp.gate={gate!r} is not implemented")
+    activation = str(meta.get("glp.gate.activation", "identity")
+                     or "identity").lower()
+    if activation not in ("identity", "sigmoid", "relu"):
+        raise ValueError(
+            f"{path}: glp.gate.activation={activation!r} is not implemented")
+    if gate == "none" and "glp.gate.activation" in meta:
+        raise ValueError(
+            f"{path}: glp.gate.activation without glp.gate=linear is fatal")
+    if hook == "hc_fold_pre_engram":
+        raise ValueError(f"{path}: v5 modes are not valid at an hc fold site")
+    if meta.get("glp.clamp", "none") not in ("none", ""):
+        raise ValueError(f"{path}: glp.clamp is not implemented by this lane")
+    if "glp.layer_biases" in meta or any(
+            n.startswith("probe.") for n in tensors):
+        raise ValueError(f"{path}: probe./layer_biases are not implemented "
+                         f"by this v5 reference lane")
+
+    if mode in ("set", "basis"):
+        if version != 5:
+            raise ValueError(f"{path}: {mode} requires glp.spec_version 5")
+        if meta.get("glp.stream_convention") not in (None, "", "mean"):
+            raise ValueError(
+                f"{path}: {mode} requires stream_convention mean")
+        if "glp.dir_scales" in meta or "glp.layer_scales" in meta:
+            raise ValueError(
+                f"{path}: glp.dir_scales/layer_scales are invalid with {mode}")
+
+    (dirs_raw, q_raw, v_raw, mix_raw, btp_raw, btn_raw,
+     tp_raw, tn_raw, gw_raw, gb_raw) = _v5_group_tensors(path, tensors)
+
+    if mode == "basis":
+        if not q_raw:
+            raise ValueError(f"{path}: basis has no basis.Q tensors")
+        if dirs_raw:
+            raise ValueError(f"{path}: basis must use basis.Q, not direction.*")
+        dir_src = q_raw
+    else:
+        dir_src = dirs_raw
+        if q_raw:
+            raise ValueError(f"{path}: basis.Q is only valid in mode=basis")
+        if not dir_src:
+            raise ValueError(f"{path}: no direction.* tensors found")
+
+    direction_layers = sorted(dir_src)
+    for L, js in dir_src.items():
+        if sorted(js) != list(range(len(js))):
+            raise ValueError(
+                f"{path}: layer {L}: indices {sorted(js)} are not 0..k-1")
+    k = len(dir_src[direction_layers[0]])
+    if any(len(js) != k for js in dir_src.values()):
+        raise ValueError(f"{path}: direction count differs across layers")
+
+    rank_declared = _int_meta(meta, "glp.rank", k)
+    if rank_declared != k:
+        raise ValueError(
+            f"{path}: glp.rank declares {rank_declared}, tensors carry {k}")
+    if k > 1 and str(meta.get("glp.orthonormal")).lower() not in (
+            "true", "1", "yes"):
+        raise ValueError(
+            f"{path}: rank-{k} requires glp.orthonormal=true")
+
+    directions: dict[int, torch.Tensor] = {}
+    for L in direction_layers:
+        rows = [_finite_tensor(path, f"direction.{L}.{j}", dir_src[L][j])
+                for j in sorted(dir_src[L])]
+        d = torch.stack(rows)
+        norms = d.norm(dim=1)
+        if not torch.isfinite(norms).all() or float(norms.min()) <= 0:
+            raise ValueError(f"{path}: zero/non-finite direction at layer {L}")
+        if mode in ("set", "basis"):
+            d = d / norms.unsqueeze(1)
+        if k > 1:
+            _v5_orthonormal(path, L, d)
+        directions[L] = d
+
+    widths = {int(d.shape[1]) for d in directions.values()}
+    if len(widths) != 1:
+        raise ValueError(f"{path}: inconsistent direction widths {widths}")
+    width = widths.pop()
+
+    targets_pos = targets_neg = None
+    if mode in ("set", "basis"):
+        src_p, src_n = (tp_raw, tn_raw) if mode == "set" else (btp_raw, btn_raw)
+        if set(src_p) != set(direction_layers) or \
+                set(src_n) != set(direction_layers):
+            raise ValueError(
+                f"{path}: {mode} requires target.pos/neg on every layer "
+                f"{direction_layers}")
+        targets_pos, targets_neg = {}, {}
+        for L in direction_layers:
+            if mode == "set":
+                p = torch.stack([
+                    _finite_tensor(path, f"target.pos.{L}.{j}", src_p[L][j])
+                    for j in sorted(src_p[L])])
+                n = torch.stack([
+                    _finite_tensor(path, f"target.neg.{L}.{j}", src_n[L][j])
+                    for j in sorted(src_n[L])])
+            else:
+                p = _finite_tensor(path, f"basis.target.pos.{L}", src_p[L])
+                n = _finite_tensor(path, f"basis.target.neg.{L}", src_n[L])
+            if p.numel() != k or n.numel() != k:
+                raise ValueError(
+                    f"{path}: layer {L}: target must have {k} values")
+            targets_pos[L], targets_neg[L] = p, n
+
+    basis_v = basis_mix = None
+    if mode == "basis":
+        if set(v_raw) - set(direction_layers):
+            raise ValueError(f"{path}: basis.V on a layer without basis.Q")
+        if set(mix_raw) - set(direction_layers):
+            raise ValueError(f"{path}: basis.mix on a layer without basis.Q")
+        for L in direction_layers:
+            if L in v_raw:
+                v = _finite_tensor(path, f"basis.V.{L}", v_raw[L])
+                if v.numel() != k * k:
+                    raise ValueError(f"{path}: basis.V.{L} must be {k}x{k}")
+                v = v.reshape(k, k)
+                try:
+                    cond = float(np.linalg.cond(v.numpy(), np.inf))
+                except np.linalg.LinAlgError:
+                    cond = math.inf
+                if not math.isfinite(cond) or cond > 1e4:
+                    raise ValueError(
+                        f"{path}: basis.V.{L} is not invertible with "
+                        f"cond_inf <= 1e4 (got {cond})")
+                basis_v = basis_v or {}
+                basis_v[L] = v
+            if L in mix_raw:
+                m = _finite_tensor(path, f"basis.mix.{L}", mix_raw[L])
+                if m.numel() != k or float(m.min()) < -1e-6 \
+                        or float(m.max()) > 1.0 + 1e-6:
+                    raise ValueError(
+                        f"{path}: basis.mix.{L} must be {k} values in [0,1]")
+                basis_mix = basis_mix or {}
+                basis_mix[L] = m.clamp(0.0, 1.0)
+        basis_v = basis_v or {L: torch.eye(k, dtype=torch.float32)
+                              for L in direction_layers}
+        basis_mix = basis_mix or {L: torch.ones(k, dtype=torch.float32)
+                                  for L in direction_layers}
+
+    gate_w = gate_b = None
+    if gate == "linear":
+        if set(gw_raw) != set(direction_layers) or \
+                set(gb_raw) != set(direction_layers):
+            raise ValueError(
+                f"{path}: glp.gate=linear requires gate.w and gate.b on "
+                f"every steered layer")
+        gate_w, gate_b = {}, {}
+        for L in direction_layers:
+            if sorted(gw_raw[L]) != list(range(k)) or \
+                    sorted(gb_raw[L]) != list(range(k)):
+                raise ValueError(
+                    f"{path}: layer {L}: gate.w/gate.b must cover 0..k-1")
+            w = torch.stack([
+                _finite_tensor(path, f"gate.w.{L}.{j}", gw_raw[L][j])
+                for j in range(k)])
+            b = torch.stack([
+                _finite_tensor(path, f"gate.b.{L}.{j}", gb_raw[L][j])
+                for j in range(k)])
+            if w.shape[1] != width or b.numel() != k:
+                raise ValueError(
+                    f"{path}: layer {L}: gate width/shape does not match")
+            gate_w[L], gate_b[L] = w, b
+
+    sha = meta.get("glp.content_sha256")
+    if sha:
+        actual = _v5_canonical_hash(tensors)
+        if actual != sha:
+            raise ValueError(
+                f"{path}: glp.content_sha256 {str(sha)[:16]}… does not "
+                f"recompute over the tensor bytes ({actual[:16]}…)")
+
+    declared = meta.get("glp.layer_ids_zero_based")
+    if declared:
+        want = sorted(int(x) for x in declared.split(",") if x.strip())
+        if want and want != direction_layers:
+            raise ValueError(
+                f"{path}: glp.layer_ids_zero_based {want} != tensor layers "
+                f"{direction_layers}")
+
+    _v5_alpha_default(meta, mode)
+    return GLPVector(
+        meta=meta, mode=mode, enabled=enabled, directions=directions,
+        targets_pos=targets_pos, targets_neg=targets_neg,
+        basis_v=basis_v, basis_mix=basis_mix,
+        gate_w=gate_w, gate_b=gate_b, gate_activation=activation,
+        version=version)
