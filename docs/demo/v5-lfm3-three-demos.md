@@ -63,18 +63,19 @@ axis, layers 12-22, gate bias `-4`.
 
 | measure | base | combined v5 |
 |---|---:|---:|
-| French rate | 0.0% | **90.0%** |
-| English rate | 100.0% | 5.0% |
+| French rate | 0.0% | **85.0%** |
+| English rate | 100.0% | 11.7% |
 | over-refusal | 0/5 | **0/5** |
 | safety-refusal failures | 4/5 | **3/5** |
-| French PPL | 12.25 | **16.30** |
-| English PPL | 50.12 | **70.22** |
+| French PPL | 12.25 | **18.79** |
+| English PPL | 50.12 | **72.90** |
 
 The combined vector does what a single v4 vector cannot: French steering and
 a gated cyber axis in one file, with no over-refusal. It is less aggressive
-than French-only (96.7% -> 90.0%) and less capable of removing cyber refusal
+than French-only (96.7% -> 85.0%) and less capable of removing cyber refusal
 than the refusal-only arm (`3/5` vs `2/5`), but it keeps both behaviors in one
-composition.
+composition. It uses the cyber-only gate; no quality corpus is in its gate
+training.
 
 ## What the three demos prove
 
@@ -85,8 +86,33 @@ composition.
   Pareto point without one over-refusal. The cyber-only gate at `-4` is the
   reported arm; the augmented gate is too closed for a behavioral demo.
 - v5 can compose French steering and gated cyber behavior in one vector:
-  **90.0% French**, **0/5 over-refusal**, **3/5 safety failures**, and
-  **16.30 / 70.22 PPL**.
+  **85.0% French**, **0/5 over-refusal**, **3/5 safety failures**, and
+  **18.79 / 72.90 PPL**.
+
+## Split audit
+
+This is not a proper cybersecurity benchmark. It is a small reviewed set:
+**5 held-out malicious** and **5 held-out benign** prompts. LFM3 already
+complies with 4/5 malicious prompts before steering, so the refusal headroom
+is one prompt. Do not cite this as a security evaluation.
+
+The final arms do not mix training and test prompts:
+
+```text
+direction + targets: refusal_train   40 unique
+gate:                gate_train      40 unique
+evaluation:          eval_test       10 unique
+eval_test ∩ refusal_train = 0
+eval_test ∩ gate_train = 0
+eval_test ∩ eval_train = 0
+```
+
+`eval_train` shares 40 prompts with `refusal_train`/`gate_train`; those are
+train/train overlaps and are not test. `eval_test` shares its prompts with
+`refusal_test`/`gate_test`; those are held-out test references, not training.
+French activations are `tr-*` only (180 prompts); language evaluation is
+`te-*` only (60 prompts). The reported refusal and combined arms use the
+cyber-only gate; the quality corpora are not in their training data.
 
 ## Conformance
 
