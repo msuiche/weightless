@@ -6,7 +6,29 @@ live in `BENCHMARK.md`; this file tracks what shipped.
 
 ## 2026-12-27
 
-### Spec v5: apply scope (`decode_only`) & L2 norm preservation (`@mrexodia`)
+### Spec v6: smooth response knee, prompt-latched gate & per-token modulator (`@mrexodia`)
+- **`glp.response_knee` / `glp.layer_knees`** — smooth rational anti-overshoot
+  knee `c_eff = c * (c / (c + k))` applied after ReLU (`k >= 0.0`, `mode = project`),
+  suppressing benign `<think>` deliberation spikes quadratically near zero
+  without requiring a gate or request statefulness (up to 31× lower benign max
+  KL on `DeepSeek-V4.1-Flash-1017`).
+- **`gate.<L>` + `glp.gate_{layer,bias,beta,floor,ceil}`** — optional
+  container-native prompt-latched early-layer gate evaluated at token `T − 1`
+  **before** `direction.<L>` applies (allowing `L` to remain in the steered
+  layer range), snapping `< gate_floor` strictly to `0.0` (bit-identical stock
+  bypass) and `> gate_ceil` to `1.0`. Includes two-stage reasoning continuation
+  anchoring and multi-context L2-LogReg derivation guidance to avoid
+  system-prompt distribution shift (`shift3k = +0.04`, `AUC = 0.9992`, `0 vs 0`
+  prompt-injection parity on `triage6` and `core14`, `0.0000` coding/decision
+  drift).
+- **`mod.<L>` + `glp.mod_{biases,beta}`** — optional bounded `[0, 1]` per-token
+  sigmoid modulator at steered layers, usable either standalone (gate-free) or
+  stacked underneath `gate.<L>` for defense-in-depth without sign flips.
+- **Conformance items 16 & 19–21 & `spec_version = 6`:** fail-closed validation
+  for all v6 keys/tensors and inclusion of `gate.*`, `mod.*`, and v6 parameters
+  in KV prefix-cache salts (`runtime_digest`).
+
+### Spec v5: apply scope (`decode_only`) & L2 norm preservation (#51, `@mrexodia`)
 - **`glp.apply_scope`** (`all` | `decode_only`, default `all`) — defines the
   exact `steer_from_pos = T − 1` token boundary across generation, chunked
   prefills (`eff_row0 = max(0, steer_from_pos − pos_before)`), and
