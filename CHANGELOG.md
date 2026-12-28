@@ -2,7 +2,21 @@
 
 Date-based sections — the repo has no versioned releases yet; captain-vector
 carries its own version numbers. Newest first. Steering-effectiveness numbers
-live in `BENCHMARK.md`; this file tracks what shipped.
+live in `BENCHMARK.md`; this file tracks what shipped. Normative GLP changes
+follow [the specification process](docs/spec/PROCESS.md): proposals and
+implementation support are tracked separately, and specification history is
+linked from the version-history table.
+
+## Unreleased
+
+### Added
+- **GLP specification process and proposal registry** (`docs/spec/PROCESS.md`,
+  `docs/spec/proposals/`): numbered Core/Process/Informational proposals,
+  provisional version reservation, Draft → Review → Last Call → Accepted →
+  Final lifecycle, canonical `glp.*` namespace rules, required conformance and
+  behavioral-evidence sections, and one project changelog convention. Adds
+  review records GLP-0005 (#51) and GLP-0006 (#52) without accepting them or
+  changing the current v4 format.
 
 ## 2026-12-21 (SGLang plugin)
 

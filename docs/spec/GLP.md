@@ -9,6 +9,7 @@
 | Last updated | 2026-12-16 |
 | Contributors | [Thireus](https://github.com/msuiche/weightless/pull/4) (SGLang integration notes), [TysAIs](https://github.com/msuiche/weightless/pull/29) (tool-calling and finish-reason checks), [Duncan Ogilvie (@mrexodia)](https://github.com/msuiche/weightless/pull/38) (v4) |
 | Canonical specification | [weightle.ss/spec](https://weightle.ss/spec/) · [Markdown source](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) |
+| Change process | [Specification process](PROCESS.md) · [Proposal registry](proposals/README.md) |
 | Discussion | [Weightless issues](https://github.com/msuiche/weightless/issues) |
 
 A **GLP vector** (GGUF Layer Projection — put your model on GLP and it comes

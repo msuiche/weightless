@@ -356,6 +356,8 @@ smaller, approximated model; we do not serve it. The steering *contract* in
 | `tests/smoke/` | endpoint smoke tests: endpoint / chat / tool-call / headless omp agent loop — `tests/smoke/README.md` |
 | `docs/VECTORS.md` | full catalog of published GLP vectors: layer ranges, calibrated alpha values, validation results, and serving status |
 | `docs/spec/GLP.md` | the GLP format spec: the `glp.mode` contract, layer-id mapping, why an additive reader must refuse the file |
+| `docs/spec/PROCESS.md` | proposal lifecycle, version assignment, review/conformance bars, evaluation requirements, and changelog rules |
+| `docs/spec/proposals/` | numbered proposal registry, template, and active Core proposals; proposal numbers are distinct from `glp.spec_version` |
 | `CHANGELOG.md` | date-based ship log; steering numbers live in BENCHMARK.md |
 | `BENCHMARK.md` | steering effectiveness (all GLP vectors, all suites, with domain coverage) + the serving run log |
 
