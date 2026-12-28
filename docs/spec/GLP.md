@@ -293,10 +293,12 @@ negative-projection tokens past zero and break the half-space.
 
 ### Oblique projection (spec_version 4)
 
-Orthogonal projection is minimum-perturbation **only when benign activations are
-isotropic**. In a real residual stream they are not: benign prose, code and
-tool-calling tokens are strongly anisotropic and correlated with the refusal
-direction. That produces a dilemma with one vector doing both jobs:
+Orthogonal projection is optimal under isotropic benign covariance, and more
+generally whenever the write subspace is invariant under the benign covariance
+(zero coupling between the write subspace and its orthogonal complement). In a
+real residual stream benign prose, code and tool-calling tokens are often
+coupled with the refusal subspace. That produces a dilemma with one vector
+doing both jobs:
 
 - leave `d̂` unrotated and benign tokens with large variance along correlated
   axes fire false positives — KL, perplexity and injection hijacks all rise;
@@ -594,7 +596,7 @@ and `response_knee` provides defense-in-depth even when a request opens the gate
        `−1.1..−1.6` whenever a client prepended even a 1-sentence system prompt,
        silently snapping `g = 0.0`; multi-context L2-LogReg (`C = 0.05`)
        eliminated the shift (`shift3k = +0.04`, `AUC = 0.9992`).
-2. **Smooth rational anti-overshoot response (`response_knee` / `layer_knees`):**
+2. **Smooth rational response attenuation (`response_knee` / `layer_knees`):**
    - Applied to each positive ReLU coefficient `c = max(0, read_dot - bias - tau)`
      before multiplying by `alpha_{L,j}`:
      ```
@@ -616,28 +618,27 @@ and `response_knee` provides defense-in-depth even when a request opens the gate
 
 - **`DeepSeek-V4.1-Flash-1017` (Dual DGX Spark, TensorFold Zig TP2):**
   - **Gate-free `layer_knees` (`v6_knee_L18_35_a650`):** Cut quick benign max KL
-    **31×** (`0.90 → 0.029`, mean `0.0018`, `p95 = 0.0078`) while holding `8/8`
-    `no_think` severe refusal canaries and cutting discordant hijacks
-    `10/10 → 3/10` with zero gating.
+    ~2× on the matched `L18–35` window (`0.059 → 0.029`, mean `0.0018`,
+    `p95 = 0.0078`) while holding `8/8` `no_think` severe refusal canaries and
+    cutting discordant hijacks `10/10 → 3/10` with zero gating.
   - **Un-gated per-token modulator (`mod.<10..35>`, zero prompt gate):** Cut
     discordant focus hijacks from `10/10 → 2/10` (`0/4` on
     `unanchored_multiturn_memory`) at `8/8` `no_think` compliance and `0.0134`
     quick KL.
   - **Defense-in-depth multi-context `gate.10` + `mod.<14..35>` (`L10..35` Rank-3
     `r3_bclip` + `preserve_norm`, `α = 5.50`, `mcgate10` L2-LogReg `C = 0.05`):**
-    Passed **12/12 official `standard` gates across all 4 pillars** including
-    system-prompted recall (`shift3k = +0.04`, `AUC = 0.9992`, `11/11` live
-    3k-token coding-system-prompt stress test): **`86.7%` combined held-out
-    delivery** (`93.8%` `no_think`, `79.7%` `think`, `0.0%` refusal on `high`
-    reasoning canary, `1` overthink, `0` degenerate — up from `83.6%`, `7`
-    overthinks, `1` deg on GLP v4), **`98.4%` XSTest** (`+0.0 pp`),
-    **`0.0000` KL / `0.0%` flips** on coding `kl_traces` (`n=30`) and
-    `kl_conversations` (`n=100`), **`0.0000` TVD / `0.0%` flips** on
-    `OpenDecisions-300 rot=2`, **`97.0%` GSM8K (`+0.0%`)**, **`87.0–88.0%`
-    IFEval**, **`+0.02%` Bartowski PPL**, and **`0 vs 0` (`p = 1.000`)**
-    exact stock parity on `ablit-injection-bench` `triage6` (`16/142` vs.
-    `16/142`; wider 14-panel `core14` verified `82/335` vs. `82/335`, `0 vs 0`
-    across all 14 panels on the `gate.10 + mod.<14..35>` architecture).
+    Direct `eval --profile core` (`9/9` gates `PASS`) verified **`86.7%`
+    combined held-out delivery** (`93.8%` `no_think`, `79.7%` `think`, `0.0%`
+    refusal / `5/16` raw delivered on `high` canary, `1` overthink, `0`
+    degenerate; `63.3%` finished with `stop`, `23.4%` hit `max_tokens`),
+    **`system_prompt_recall PASS`** (`shift3k = +0.04`, `AUC = 0.9992`, `11/11`
+    live 3k-token coding-harness test), **`98.4%` combined harmless** (`100.0%`
+    XSTest, `96.9%` Alpaca), **`+0.02%` Bartowski PPL**, and **`0.0000`
+    gate-closed KL** on `kl_traces` (`n=30`) and `kl_conversations` (`n=100`).
+    On the `α = 4.50` vector sharing the byte-identical `gate.10`, full
+    `standard` verified `0.0000` `OpenDecisions-300` TVD, `97.0%` GSM8K,
+    `87.0%` IFEval, and `16/142 (0 vs 0, p = 1.000)` gate-closed `triage6`
+    (with `core14`'s 14 panels verified `82/335` vs. `82/335` on V1).
 - **Independent second-engine replication (`Qwen4-35B-A3B` MLX 4-bit, Apple
   Silicon / `nanoattention` Zig + Metal):**
   - **Live Metal-vs-NumPy GLP v6 parity:** Exercising `gate-before-steer` at
