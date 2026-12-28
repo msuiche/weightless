@@ -445,8 +445,9 @@ write, bitwise identical to stock).
 **Multi-turn chat and KV prefix caches.** `T` is the full prompt token count
 of the current request, including prior user, assistant, and tool turns; prior
 assistant turns are part of the prompt and are **not** re-steered on a cold
-prefill. `glp.apply_scope` must be included in the KV prefix-cache salt
-(`runtime_digest`). Because `0..T−2` stay unsteered, a reader **may** share
+prefill. The KV prefix-cache salt (`runtime_digest`) must include the resolved
+apply scope and every other effective steering parameter after defaults have
+been resolved. Because `0..T−2` stay unsteered, a reader **may** share
 those prefix pages with the unsteered stock cache *only if* it tracks the
 steering boundary per position and never serves a steered `T − 1` or decode
 page to an unsteered or differently steered request; otherwise, salt the full
@@ -470,7 +471,13 @@ under `glp.apply_scope = "decode_only"` must match generation:
   perplexity or prompt-NLL KL): set `steer_from_pos = 0` so every scored
   position sees the active operator rather than silently returning stock
   logprobs. Callers measuring `decode_only` continuation KL must supply an
-  explicit `prompt` + `continuation` split.
+  explicit `prompt` + `continuation` split. This scoring mode and generation
+  have different steering boundaries and **must not share steered cache
+  entries**. Include a runtime `prefill_input_mode` dimension (`generation`
+  versus `unsplit_scoring`) in `runtime_digest`; this is a serving-mode value,
+  not a GGUF metadata key. Prompt+continuation and prompt-only last-token
+  scoring use the same `T − 1` boundary as generation and may share the
+  `generation` cache identity when every other effective parameter matches.
 
 #### `glp.preserve_norm` — L2 norm restoration
 
@@ -499,14 +506,10 @@ resulting scale is non-finite or non-positive.
 | `mean` | each stream `h_s ∈ R^H` independently (after subtracting the broadcast `Δ` from every stream); norm guards apply per stream |
 | `single` | stream 0 (`h_0 ∈ R^H`); streams `1..S−1` are untouched |
 
-#### Legacy `controlvector.*` transition aliases
-
 Writers targeting `spec_version = 5` emit only `glp.apply_scope` and
-`glp.preserve_norm` (omitting either key when at its default). On pre-v5 files
-(`glp.spec_version <= 4`), a reader **may** accept `controlvector.apply_scope`
-and `controlvector.preserve_norm` as transition aliases using the identical
-validation and arithmetic rules above. A reader **must fail** if both a `glp.*`
-key and its `controlvector.*` counterpart are present with conflicting values.
+`glp.preserve_norm` (omitting either key when at its default). Other namespaces
+are not aliases: `controlvector.apply_scope` and
+`controlvector.preserve_norm` must not change reader behavior.
 
 #### Measured effect
 
@@ -929,16 +932,20 @@ A conforming reader **must**:
     `rank > 1`. Subtract the bias from the read inner product **before**
     applying the clamp. A bias without `probe.*` is valid and means affine
     orthogonal projection (`read = direction`).
-16. Include `direction.*`, `probe.*`, `gate.*`, and `mod.*` bytes,
-    `glp.alpha_default`, `glp.dir_scales`, `glp.layer_scales`,
-    `glp.layer_biases`, `glp.clamp`, any clamp thresholds (`glp.clamp_tau` /
-    `glp.layer_taus`), `glp.stream_convention`, `glp.apply_scope`,
-    `glp.preserve_norm`, `glp.response_knee`, `glp.layer_knees`,
-    `glp.gate_*`, and `glp.mod_*` in any KV prefix-cache salt. Two requests that
-    differ only in probe, bias, clamp, scope, norm preservation, knee, gate,
-    modulator, or per-layer scales produce different steered streams, so a cache
-    keyed on `direction.*` alone will serve a mismatched or stock prefix to a
-    steered request.
+16. Build the KV prefix-cache salt from the **resolved effective steering
+    configuration**, after applying defaults. Include `direction.*`, `probe.*`,
+    `gate.*`, and `mod.*` bytes, the resolved layer set, `glp.alpha_default`,
+    `glp.dir_scales`, `glp.layer_scales`, `glp.layer_biases`, `glp.clamp`,
+    any clamp thresholds (`glp.clamp_tau` / `glp.layer_taus`),
+    `glp.stream_convention`, `glp.apply_scope`, `glp.preserve_norm`,
+    `glp.response_knee`, `glp.layer_knees`, `glp.gate_*`, `glp.mod_*`, and the
+    runtime `prefill_input_mode` defined above. Omitting an optional key and
+    explicitly supplying its default **must produce the same salt**; different
+    effective values **must not share** a salt. Other namespaces are not
+    aliases and never supply these values. Two requests that differ in any
+    effective parameter produce different steered streams, so a cache keyed on
+    `direction.*` alone will serve a mismatched or stock prefix to a steered
+    request.
 17. Read `glp.apply_scope` when present. **Fail** on a value it does not
     implement (`all`, `decode_only`), require `glp.spec_version >= 5` whenever
     the key is present (even if set to `all`), and default to `all` when absent.
@@ -947,9 +954,10 @@ A conforming reader **must**:
     and all generated tokens), across chunked prefills
     (`eff_row0 = max(0, steer_from_pos − pos_before)`), and on teacher-forced
     logprobs (both `prompt` + `continuation` and prompt-only single last-token
-    `positions == [T − 1]`; `0` on unsplit multi-position slices). **Fail** if
-    both `glp.apply_scope` and legacy `controlvector.apply_scope` are present
-    with conflicting values.
+    `positions == [T − 1]`; `0` on unsplit multi-position slices). Include
+    `prefill_input_mode` in the cache salt so unsplit scoring (`0`) and
+    generation (`T − 1`) never share steered pages; when this distinction is
+    unavailable, disable cross-request steered-prefix reuse for unsplit scoring.
 18. Read `glp.preserve_norm` when present. Require `bool`,
     `glp.spec_version >= 5` whenever the key is present (even if `false`), and
     `glp.mode = project` whenever `true` (**fail** if `true` with
@@ -959,9 +967,7 @@ A conforming reader **must**:
     `glp.stream_convention` (`S·H` for `concat`, per-stream `H` for
     `per_stream` and `mean`, stream 0 `H` for `single`), skipping the rescale
     when all effective coefficients are zero or when `‖h‖_2 ≤ 1e-6` or
-    `‖h'‖_2 ≤ 1e-6` (or the scale is non-finite). **Fail** if both
-    `glp.preserve_norm` and legacy `controlvector.preserve_norm` are present
-    with conflicting values.
+    `‖h'‖_2 ≤ 1e-6` (or the scale is non-finite).
 19. Read `glp.response_knee` and `glp.layer_knees` when present. Require
     `glp.spec_version >= 6`, `glp.mode = project`, `glp.clamp = relu` whenever
     any knee value is `> 0.0` (`c / (c + k)` is singular at `c = −k` under
