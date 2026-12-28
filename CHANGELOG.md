@@ -16,7 +16,9 @@ live in `BENCHMARK.md`; this file tracks what shipped.
   container-native prompt-latched early-layer gate evaluated at token `T − 1`
   **before** `direction.<L>` applies (allowing `L` to remain in the steered
   layer range), snapping `< gate_floor` strictly to `0.0` (bit-identical stock
-  bypass) and `> gate_ceil` to `1.0`. Includes two-stage reasoning continuation
+  bypass) and `> gate_ceil` to `1.0`. Gated files require
+  `apply_scope = decode_only`, since a gate evaluated at `T − 1` cannot undo
+  earlier prefill edits. Includes two-stage reasoning continuation
   anchoring and multi-context L2-LogReg derivation guidance to avoid
   system-prompt distribution shift (`shift3k = +0.04`, `AUC = 0.9992`, `0 vs 0`
   prompt-injection parity on `triage6` and `core14`, `0.0000` coding/decision
@@ -24,9 +26,12 @@ live in `BENCHMARK.md`; this file tracks what shipped.
 - **`mod.<L>` + `glp.mod_{biases,beta}`** — optional bounded `[0, 1]` per-token
   sigmoid modulator at steered layers, usable either standalone (gate-free) or
   stacked underneath `gate.<L>` for defense-in-depth without sign flips.
-- **Conformance items 16 & 19–21 & `spec_version = 6`:** fail-closed validation
-  for all v6 keys/tensors and inclusion of `gate.*`, `mod.*`, and v6 parameters
-  in KV prefix-cache salts (`runtime_digest`).
+- **Conformance items 16 & 19–22 & `spec_version = 6`:** fail-closed validation
+  for all v6 keys/tensors, finite modulator parameters, and rejection of orphan
+  gate/modulator metadata. Defines multi-copy gate/modulator reads and the exact
+  clamp → knee → gate/modulator → norm-restoration order. `content_sha256`
+  covers `direction.*`, `probe.*`, `gate.*`, and `mod.*`; `runtime_digest` also
+  includes all v6 parameters and the generation/unsplit-scoring mode.
 
 ### Spec v5: apply scope (`decode_only`) & L2 norm preservation (#51, `@mrexodia`)
 - **`glp.apply_scope`** (`all` | `decode_only`, default `all`) — defines the

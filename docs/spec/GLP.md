@@ -360,6 +360,15 @@ alongside `glp.probe_sha256` for compatibility with deployed engines, while
 `hademarus audit` / `read_glp` accept both the unified `sha256(directions ||
 probes)` digest and the direction-only digest.)*
 
+From v6, `glp.content_sha256` covers every behavior-bearing tensor in grouped
+canonical order: `sha256(directions || probes || gate || mod)`. Directions and
+probes retain their `(layer, dir)` ordering; the optional single gate tensor
+follows, followed by `mod.<L>` tensors in layer order. Absent groups contribute
+zero bytes, so a v6 file without gate/mod tensors retains the v4 digest. A
+reader **must recompute** this digest and fail on mismatch. Gate/modulator
+scalar parameters are metadata covered by `runtime_digest`, not tensor bytes in
+`content_sha256`.
+
 **α > 1 is a tuned parameter, not a property.** With a biorthogonal read,
 `α > 1` subtracts more than the measured component and pushes tokens past
 `μ_neg` — the same overshoot symmetric projection suffers, in the oblique
@@ -559,6 +568,21 @@ and `response_knee` provides defense-in-depth even when a request opens the gate
 | `glp.mod_biases` | string (`L:b,...`) | absent | Optional per-layer bias subtracted from `dot(mod.<L>, h)` before sigmoid (`0.0` when omitted). |
 | `glp.mod_beta` | float32 | `1.0` | Sigmoid sharpness for per-token `mod.<L>` modulation (`1 / (1 + exp(-mod_beta * (dot - mod_bias)))`). |
 
+A file carrying `gate.<L>` **must** set `glp.apply_scope = "decode_only"`.
+Readers **must reject** a gated file when the scope is `all` or omitted (and
+therefore defaults to `all`). The gate is evaluated at `T − 1`, so it cannot
+retroactively undo edits to earlier prompt positions; `decode_only` is what
+makes a closed gate bit-identical to stock. Knee- and modulator-only files may
+use either v5 scope.
+
+**Multi-copy gate/modulator reads.** Both primitives produce one scalar per
+token, never an independent gate per stream. Resolve the activation passed to
+`gate.<L>` and `mod.<L>` using `glp.stream_convention`: stream 0 for `single`,
+the arithmetic mean of the per-stream raw dot products for `mean` and
+`per_stream`, and one stream-major flattened dot product for `concat`. Subtract
+the bias and apply the sigmoid/step only after that reduction. Thus every copy
+at a token shares the same prompt gate `g` and modulator `m`.
+
 #### Exact runtime semantics
 
 1. **Prompt-latched early-layer gate (gate-before-steer ordering):**
@@ -578,7 +602,9 @@ and `response_knee` provides defense-in-depth even when a request opens the gate
      (bit-identical to stock). Concurrent batched requests maintain independent
      per-slot latched gate values, and teacher-forced logprobs endpoints
      evaluate `gate.<L_g>` on the prompt's `T − 1` token and carry `g` across
-     continuation tokens.
+     continuation tokens. For unsplit multi-position scoring, either evaluate
+     the gate in a separate pre-pass before the scored pass or **refuse** the
+     request; never guess a gate value before `T − 1` has been evaluated.
    - **Two-stage reasoning continuations:** Client harnesses that enforce a
      thinking budget over `/v1/completions` split a single assistant turn into
      stage 1 (`...<think>\n`) and stage 2
@@ -620,6 +646,23 @@ and `response_knee` provides defense-in-depth even when a request opens the gate
    - Like `gate.<L>`, train `mod.<L>`'s direction strictly on
      chat-template-matched positive vs. negative pairs (using un-templated
      decode activations only for scalar bias/gain calibration).
+
+4. **Composition order (normative):** at every steered `(layer L, direction j)`,
+   compute the read from that layer's pre-edit activation and apply the
+   primitives in exactly this order:
+   ```
+   c       = ReLU(read_dot - bias - tau)        # or identity when clamp=none
+   c       = c * (c / (c + knee))               # only when knee > 0
+   m       = sigmoid(mod_beta * (read(mod.<L>, h) - mod_bias_L))
+             # m = 1 when the layer has no modulator; one m for every j at L
+   c_eff   = c * alpha_{L,j} * g * m             # g = 1 without a prompt gate
+   h      <- h - c_eff * direction.<L>.<j>
+   ```
+   The knee therefore acts on the clamped read **before** gate/modulator
+   scaling; gate and modulator scalars commute with each other but never move
+   ahead of the nonlinear knee. Modulator reads use the layer's pre-edit `h`.
+   Apply v5 `preserve_norm`, when enabled, only after the complete gated,
+   kneed, modulated edit.
 
 #### Measured effect
 
@@ -976,17 +1019,28 @@ A conforming reader **must**:
     after `ReLU(dot - tau)` whenever `knee > 0`.
 20. Read `glp.gate_layer`, `glp.gate_bias`, `glp.gate_beta`, `glp.gate_floor`,
     `glp.gate_ceil`, and `gate.<L>` when present. Require `glp.spec_version >= 6`,
-    at most one `gate.<L>` tensor (F32, 1-D, matching width, finite non-zero,
-    matching `glp.gate_layer` when declared), finite parameters, and
-    `0 <= gate_floor <= gate_ceil <= 1`. Evaluate `gate.<L>` on token `T − 1`
-    **before** `direction.<L>` applies, latch `g` per request/slot across
-    subsequent layers and decode steps, skip steering bit-identically when
-    `g == 0.0`, and include all gate bytes/parameters in the KV prefix-cache
-    `runtime_digest`.
+    `glp.apply_scope = decode_only`, exactly one `gate.<L>` tensor whenever any
+    gate parameter is present (F32, 1-D, matching width, finite non-zero,
+    matching `glp.gate_layer` when declared), finite parameters,
+    `gate_beta >= 0`, and `0 <= gate_floor <= gate_ceil <= 1`. Reject gate
+    parameters without a gate tensor. Evaluate `gate.<L>` on token `T − 1`
+    **before** `direction.<L>` applies, using the multi-copy reduction above,
+    and latch `g` per request/slot across subsequent layers and decode steps.
+    Skip steering bit-identically when `g == 0.0`; reject
+    `apply_scope = all` because earlier prefill edits could not be undone.
+    Include all gate bytes/parameters in the KV prefix-cache `runtime_digest`.
 21. Read `mod.<L>`, `glp.mod_biases`, and `glp.mod_beta` when present. Require
     `glp.spec_version >= 6`, `glp.mode = project`, F32 finite non-zero 1-D
-    tensors matching width, and every layer `L` present in `direction.*`.
+    tensors matching width, every layer `L` present in `direction.*`, finite
+    `mod_beta >= 0`, and a finite bias for every listed layer. Reject
+    `glp.mod_beta` without any `mod.<L>` and reject every `glp.mod_biases`
+    entry without its corresponding `mod.<L>`. Compute one modulator per token
+    using the multi-copy reduction above and that layer's pre-edit activation.
     Include `mod.*` bytes and parameters in `runtime_digest`.
+22. For v6, recompute `glp.content_sha256` as
+    `sha256(directions || probes || gate || mod)` in the grouped canonical order
+    above and fail on mismatch. Apply the normative composition order: clamp,
+    knee, then gate/modulator scaling, followed by optional norm restoration.
 
 (6) is easy to miss because the existing loader sums across `--control-vector`
 arguments unconditionally, and the sum of two unit directions is not a unit
