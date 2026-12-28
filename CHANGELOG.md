@@ -19,9 +19,11 @@ live in `BENCHMARK.md`; this file tracks what shipped.
   least one direction fires, with strict guards against zero-edit 1-ULP noise
   and near-zero norm collapse (`<= 1e-6`).
 - **Conformance items 16–18 & `spec_version = 5`:** fail-closed enforcement
-  (`spec_version >= 5` whenever either native key is present, conflict errors
-  against legacy `controlvector.*` transition aliases, and KV prefix-cache
-  salting of `glp.apply_scope` and `glp.preserve_norm`).
+  (`spec_version >= 5` whenever either native key is present) and KV
+  prefix-cache salting of resolved `glp.apply_scope` and `glp.preserve_norm`.
+  Cache identity is computed from canonical `glp.*` values after defaults and
+  separates generation from unsplit logprob scoring because their steering
+  boundaries differ. Other namespaces are not aliases.
 
 ## 2026-12-21 (SGLang plugin)
 
