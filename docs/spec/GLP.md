@@ -199,8 +199,8 @@ reader needs to tell those apart. Conflating them is how a format rots.
 | `glp.probe_sha256` | string | Optional, redundant when `content_sha256` already covers `probe.*` (see *Oblique projection*). Hex SHA-256 over the `probe.*` tensors in canonical order. |
 | `glp.apply_scope` | string | Optional. `all` (every token, the default) or `decode_only` (skip prompt tokens `0..T−2`, steer `T−1` and all generated tokens). Version 5. **Fatal if unrecognised.** |
 | `glp.preserve_norm` | bool | Optional. `false` (the default) or `true` (restore pre-projection L2 norm after a non-zero edit). Version 5. Valid only with `glp.mode = project`. |
-| `glp.response_knee` | float32 | Optional. Smooth rational knee `k >= 0.0` applied to positive ReLU coefficients (`c * (c / (c + k))`). Default `0.0` (standard linear ReLU). Version 6. Valid only with `glp.mode = project`. |
-| `glp.layer_knees` | string | Optional. Comma-separated `L:k` pairs (`k >= 0.0`) overriding `glp.response_knee` at listed steered layers. Version 6. Valid only with `glp.mode = project`. |
+| `glp.response_knee` | float32 | Optional. Smooth rational knee `k >= 0.0` applied to positive ReLU coefficients (`c * (c / (c + k))`). Default `0.0` (standard linear ReLU). Version 6. Requires `glp.mode = project` and `glp.clamp = relu` whenever `k > 0`. |
+| `glp.layer_knees` | string | Optional. Comma-separated `L:k` pairs (`k >= 0.0`) overriding `glp.response_knee` at listed steered layers. Version 6. Requires `glp.mode = project` and `glp.clamp = relu` whenever any `k > 0`. |
 | `glp.gate_layer` | uint32 | Optional. Layer `L_g` where prompt-latched `gate.<L_g>` is evaluated at token `T − 1` before `direction.<L_g>` applies. Version 6. |
 | `glp.gate_bias` | float32 | Optional. Offset subtracted from `dot(gate.<L_g>, h_{T-1})`. Default `0.0`. Version 6. |
 | `glp.gate_beta` | float32 | Optional. Sigmoid sharpness for `gate.<L_g>` (`0.0` = hard step). Default `4.0`. Version 6. |
@@ -957,9 +957,11 @@ A conforming reader **must**:
     `glp.preserve_norm` and legacy `controlvector.preserve_norm` are present
     with conflicting values.
 19. Read `glp.response_knee` and `glp.layer_knees` when present. Require
-    `glp.spec_version >= 6`, `glp.mode = project`, finite values `>= 0.0`, and
-    every layer in `glp.layer_knees` present in `direction.*`. Apply
-    `c <- c * (c / (c + knee))` after `ReLU(dot - tau)` whenever `knee > 0`.
+    `glp.spec_version >= 6`, `glp.mode = project`, `glp.clamp = relu` whenever
+    any knee value is `> 0.0` (`c / (c + k)` is singular at `c = −k` under
+    symmetric projection), finite values `>= 0.0`, and every layer in
+    `glp.layer_knees` present in `direction.*`. Apply `c <- c * (c / (c + knee))`
+    after `ReLU(dot - tau)` whenever `knee > 0`.
 20. Read `glp.gate_layer`, `glp.gate_bias`, `glp.gate_beta`, `glp.gate_floor`,
     `glp.gate_ceil`, and `gate.<L>` when present. Require `glp.spec_version >= 6`,
     at most one `gate.<L>` tensor (F32, 1-D, matching width, finite non-zero,
