@@ -18,7 +18,9 @@ live in `BENCHMARK.md`; this file tracks what shipped.
   layer range), snapping `< gate_floor` strictly to `0.0` (bit-identical stock
   bypass) and `> gate_ceil` to `1.0`. Gated files require
   `apply_scope = decode_only`, since a gate evaluated at `T − 1` cannot undo
-  earlier prefill edits. Includes two-stage reasoning continuation
+  earlier prefill edits. The gate layer must be at or before the first steered
+  layer, and fold-site engines must latch before both fold and companion writer.
+  Includes two-stage reasoning continuation
   anchoring and multi-context L2-LogReg derivation guidance to avoid
   system-prompt distribution shift (`shift3k = +0.04`, `AUC = 0.9992`, `0 vs 0`
   prompt-injection parity on `triage6` and `core14`, `0.0000` coding/decision
@@ -31,7 +33,9 @@ live in `BENCHMARK.md`; this file tracks what shipped.
   gate/modulator metadata. Defines multi-copy gate/modulator reads and the exact
   clamp → knee → gate/modulator → norm-restoration order. `content_sha256`
   covers `direction.*`, `probe.*`, `gate.*`, and `mod.*`; `runtime_digest` also
-  includes all v6 parameters and the generation/unsplit-scoring mode.
+  includes all v6 parameters and the generation/unsplit-scoring mode. The graph
+  recipe uses the final effective coefficient for projection and zero-edit norm
+  guards.
 
 ### Spec v5: apply scope (`decode_only`) & L2 norm preservation (#51, `@mrexodia`)
 - **`glp.apply_scope`** (`all` | `decode_only`, default `all`) — defines the

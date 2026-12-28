@@ -573,7 +573,12 @@ Readers **must reject** a gated file when the scope is `all` or omitted (and
 therefore defaults to `all`). The gate is evaluated at `T − 1`, so it cannot
 retroactively undo edits to earlier prompt positions; `decode_only` is what
 makes a closed gate bit-identical to stock. Knee- and modulator-only files may
-use either v5 scope.
+use either v5 scope. The gate layer must also satisfy
+`L_g <= min(direction.* layers)`: no direction or companion writer may execute
+before `g` is known. At `hc_fold_pre_engram`, evaluate and latch the gate before
+the earlier of layer `L_g`'s fold and companion attention writer, using the
+same multi-copy stream presentation as the first steering read. An engine that
+cannot gate both halves before their first edit **must reject** the file.
 
 **Multi-copy gate/modulator reads.** Both primitives produce one scalar per
 token, never an independent gate per stream. Resolve the activation passed to
@@ -593,9 +598,11 @@ at a token shares the same prompt gate `g` and modulator `m`.
            = 1.0 / (1.0 + exp(-glp.gate_beta * score))    otherwise
      g     = 0.0 if g < glp.gate_floor else (1.0 if g > glp.gate_ceil else g)
      ```
-   - **Ordering invariant:** `gate.<L_g>` **must** be evaluated *before*
-     `direction.<L_g>` is applied, so `L_g` itself may belong to the steered
-     layer set (e.g. `gate.10` gating `L10..35`) without mutating its own input.
+   - **Ordering invariant:** `gate.<L_g>` **must** be evaluated *before* the
+     first direction or companion writer in the file, and before
+     `direction.<L_g>` when `L_g` itself belongs to the steered layer set
+     (e.g. `gate.10` gating `L10..35`). Thus no earlier layer can edit `T − 1`
+     before the gate closes, and the gate never reads its own steered output.
    - `g` latches per sequence/request slot for all remaining layers of prefill
      and every subsequent decode step of that request, scaling every effective
      `alpha_{L,j}` by `g`. When `g == 0.0`, steering is skipped completely
@@ -1016,19 +1023,22 @@ A conforming reader **must**:
     any knee value is `> 0.0` (`c / (c + k)` is singular at `c = −k` under
     symmetric projection), finite values `>= 0.0`, and every layer in
     `glp.layer_knees` present in `direction.*`. Apply `c <- c * (c / (c + knee))`
-    after `ReLU(dot - tau)` whenever `knee > 0`.
+    after `ReLU(read_dot - bias - tau)` whenever `knee > 0`.
 20. Read `glp.gate_layer`, `glp.gate_bias`, `glp.gate_beta`, `glp.gate_floor`,
     `glp.gate_ceil`, and `gate.<L>` when present. Require `glp.spec_version >= 6`,
     `glp.apply_scope = decode_only`, exactly one `gate.<L>` tensor whenever any
     gate parameter is present (F32, 1-D, matching width, finite non-zero,
     matching `glp.gate_layer` when declared), finite parameters,
     `gate_beta >= 0`, and `0 <= gate_floor <= gate_ceil <= 1`. Reject gate
-    parameters without a gate tensor. Evaluate `gate.<L>` on token `T − 1`
-    **before** `direction.<L>` applies, using the multi-copy reduction above,
-    and latch `g` per request/slot across subsequent layers and decode steps.
-    Skip steering bit-identically when `g == 0.0`; reject
-    `apply_scope = all` because earlier prefill edits could not be undone.
-    Include all gate bytes/parameters in the KV prefix-cache `runtime_digest`.
+    parameters without a gate tensor and reject
+    `L_g > min(direction.* layers)`. Evaluate `gate.<L>` on token `T − 1`
+    before the first direction or companion writer, using the multi-copy
+    reduction above, and latch `g` per request/slot across subsequent layers
+    and decode steps. At an hc fold site, latch before the earlier of the fold
+    and companion writer or reject the file. Skip steering bit-identically when
+    `g == 0.0`; reject `apply_scope = all` because earlier prefill edits could
+    not be undone. Include all gate bytes/parameters in the KV prefix-cache
+    `runtime_digest`.
 21. Read `mod.<L>`, `glp.mod_biases`, and `glp.mod_beta` when present. Require
     `glp.spec_version >= 6`, `glp.mode = project`, F32 finite non-zero 1-D
     tensors matching width, every layer `L` present in `direction.*`, finite
@@ -1197,8 +1207,8 @@ One `max` on a `[k, n_tokens]` tensor — negligible against the two matmuls, an
 it needs no new kernel. Keep the dot, the clamp and the subtraction in FP32
 before casting back to the activation dtype.
 
-Oblique projection changes only the first line — the read uses the probe
-instead of the write basis, and the bias is subtracted before the clamp:
+Through v5, oblique projection changes only the first line — the read uses the
+probe instead of the write basis, and the bias is subtracted before the clamp:
 
 ```
 coef = sub(mul_mat(probe, h), bias)   # probe = direction when orthogonal
@@ -1209,9 +1219,29 @@ h_new = sub(h, scale(proj, alpha))
 h    = scale(h_new, norm(h) / norm(h_new))   # if both norms > 1e-6
 ```
 
-One extra subtraction on a `[k, n_tokens]` tensor, `k` typically 1–2 (plus two
-L2 reductions per fired token when `preserve_norm = true`, and a row-slice
-offset when `apply_scope = "decode_only"`). No new kernels, no decode slowdown.
+For v6, form the **final effective coefficient** before projecting back. This
+block replaces the v1–v5 scaling above; in particular, norm restoration tests
+the final coefficient after knee, gate, and modulator scaling:
+
+```
+coef = sub(mul_mat(probe, h), bias)   # probe = direction when orthogonal
+coef = max(coef - tau, 0)             # only when glp.clamp = "relu"
+coef = mul(coef, div(coef, add(coef, knee)))       # only when knee > 0
+mod  = sigmoid(scale(sub(mul_mat(mod.<L>, h), mod_bias), mod_beta))
+                                     # mod = 1 when no mod.<L> is present
+coef = scale(coef, alpha * g)        # g = 1 when no prompt gate is present
+coef = mul(coef, mod)                # read mod from pre-edit h
+proj = mul(repeat(direction, h), coef)
+h_new = sub(h, proj)
+# only when glp.preserve_norm = true and any(coef != 0):
+h    = scale(h_new, norm(h) / norm(h_new))         # if both norms > 1e-6
+```
+
+Through v5, oblique projection adds one subtraction on a `[k, n_tokens]`
+tensor, `k` typically 1–2, plus two L2 reductions per fired token when
+`preserve_norm = true` and a row-slice offset when
+`apply_scope = "decode_only"`. V6 adds the rational knee and optional
+modulator dot/sigmoid. Keep all effective-coefficient arithmetic in FP32.
 
 ## Implementations
 
