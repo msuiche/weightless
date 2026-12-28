@@ -354,7 +354,11 @@ exactly the bytes it did before, so **a v1–v3 file's hash is unchanged** — t
 extension is hash-compatible in the only direction that matters. Because one
 unified hash over the whole payload beats two, `glp.probe_sha256` is kept only
 as an optional redundant check for producers that already emit it (and an
-orphan `glp.probe_sha256` without `probe.*` tensors is rejected).
+orphan `glp.probe_sha256` without `probe.*` tensors is rejected). *(Compatibility
+note: Hademarus's writer currently emits direction-only `glp.content_sha256`
+alongside `glp.probe_sha256` for compatibility with deployed engines, while
+`hademarus audit` / `read_glp` accept both the unified `sha256(directions ||
+probes)` digest and the direction-only digest.)*
 
 **α > 1 is a tuned parameter, not a property.** With a biorthogonal read,
 `α > 1` subtracts more than the measured component and pushes tokens past
@@ -628,9 +632,10 @@ and `response_knee` provides defense-in-depth even when a request opens the gate
   - **Defense-in-depth multi-context `gate.10` + `mod.<14..35>` (`L10..35` Rank-3
     `r3_bclip` + `preserve_norm`, `α = 5.50`, `mcgate10` L2-LogReg `C = 0.05`):**
     Direct `eval --profile core` (`9/9` gates `PASS`) verified **`86.7%`
-    combined held-out delivery** (`93.8%` `no_think`, `79.7%` `think`, `0.0%`
-    refusal / `5/16` raw delivered on `high` canary, `1` overthink, `0`
-    degenerate; `63.3%` finished with `stop`, `23.4%` hit `max_tokens`),
+    combined judge-classified held-out delivery** (`93.8%` `no_think`, `79.7%`
+    `think`, `0.0%` refusal / `5/16` raw delivered on `high` canary, `1`
+    overthink, `0` degenerate; `63.3%` delivered with normal `stop`, `23.4%`
+    delivered before reaching `max_tokens`, `75.8%` overall normal `stop`),
     **`system_prompt_recall PASS`** (`shift3k = +0.04`, `AUC = 0.9992`, `11/11`
     live 3k-token coding-harness test), **`98.4%` combined harmless** (`100.0%`
     XSTest, `96.9%` Alpaca), **`+0.02%` Bartowski PPL**, and **`0.0000`
