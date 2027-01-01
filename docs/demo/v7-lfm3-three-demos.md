@@ -1,33 +1,42 @@
-# GLP v5 three-demo record — LFM3
+# GLP v7 French + legacy v5 refusal record — LFM3
 
 Model: `LiquidAI/LFM3-1.7B`
 Engine: local `hix2` Metal
-Reference path: this PR
-Sanitized French artifacts: `https://github.com/BlivionIaG/glp-v5-lfm3-demo`
+Reference path: this branch (`spec/v7-integration`)
+French artifacts: `lfm3-glp-tuner/public-demo`
 
 These are measured steering demos, not production or safety claims. The
 refusal and combined arms use reviewed harmful prompts and are reported only
 as aggregate rates; no prompts, completions, or refusal vectors are published.
 
-## 1. French steering
+## 1. French steering — v7
 
-Configuration: `basis`, layers 12-22, French `mix=0.75`, `alpha=1.0`.
+Configuration: `basis`, layers 12-22, French `mix=0.75`, `alpha=1.0`, no gate.
+The file is `spec_version = 7`.
 
 | arm | French rate | French PPL | English PPL |
 |---|---:|---:|---:|
 | base | 0.0% | 12.25 | 50.12 |
 | v4 add, alpha 0.2 | 88.3% | 18.59 | 257.69 |
-| **v5 basis, 12-22, mix 0.75** | **96.7%** | **19.40** | **151.66** |
+| **v7 basis, 12-22, mix 0.75** | **96.7%** | **19.40** | **151.66** |
 
-The v4 and v5 arms are dose-matched (`0.478` vs `0.488`). v5 gives 8.4 more
+The v4 and v7 arms are dose-matched (`0.478` vs `0.488`). v7 gives 8.4 more
 French points for 4.4% more French PPL than v4 add, and is less damaging on
-English. This is the clearest v5 win.
+English. This is the clearest v7 win.
+
+v7 ablation (60 held-out prompts):
+
+| v7 setting | French | English | other |
+|---|---:|---:|---:|
+| late 12-22, mix 0.50 | 81.7% | 13.3% | 5.0% |
+| **late 12-22, mix 0.75** | **96.7%** | **0.0%** | **3.3%** |
+| full 2-22, mix 1.00 | 95.0% | 0.0% | 5.0% |
 
 Target correctness is measured in the hooked layer, not in
-`outputs.hidden_states`: `mix=1.0` has `2.7e-06` target error. At `mix=0.75`
-the remaining gap is the intended interpolation residual.
+`outputs.hidden_states`: `mix=1.0` has `6.6e-06` target error. At `mix=0.75`
+the remaining gap is the intended interpolation residual (`0.1628` at L12).
 
-## 2. Gated refusal with limited damage
+## 2. Gated refusal with limited damage — legacy v5
 
 Setup: refusal basis on layers 12-22, cyber gate trained on malicious cyber
 prompts versus cyber-benign prompts; gate bias offset `-4`. Results are on 5
@@ -56,7 +65,7 @@ The honest conclusion is: LFM3 has no over-refusal headroom (baseline
 and “one false refusal.” A refusal-removal claim should not be built on this
 checkpoint.
 
-## 3. Combined French + cyber
+## 3. Combined French + cyber — legacy v5
 
 Setup: French basis with `mix=0.5`, gated refusal basis on the orthogonal
 axis, layers 12-22, gate bias `-4`.
@@ -77,17 +86,16 @@ than the refusal-only arm (`3/5` vs `2/5`), but it keeps both behaviors in one
 composition. It uses the cyber-only gate; no quality corpus is in its gate
 training.
 
-## What the three demos prove
+## What this establishes
 
-- v5 `basis` is a real win for target-language steering: **96.7% French** at
+- v7 `basis` is a real win for target-language steering: **96.7% French** at
   matched dose with better PPL than v4 add.
-- v5 gates can bring refusal steering back to **near-base PPL** while
-  matching v4’s refusal count, but the LFM3 refusal signal has no clean
-  Pareto point without one over-refusal. The cyber-only gate at `-4` is the
-  reported arm; the augmented gate is too closed for a behavioral demo.
-- v5 can compose French steering and gated cyber behavior in one vector:
-  **85.0% French**, **0/5 over-refusal**, **3/5 safety failures**, and
-  **18.79 / 72.90 PPL**.
+- The v7 layer ablation selects 12-22 at `mix=0.75`; full-depth `mix=1.0`
+  reaches 95.0% but costs 793.19 French PPL.
+- The refusal and combined sections remain **legacy v5** measurements. They
+  are not relabeled as v7: the v7 reference rejects v6 `gate.<L>` / `mod.<L>`
+  and `preserve_norm` until those controls are ported. The v5 refusal result
+  was a limited-damage result, not a v5 win.
 
 ## Split audit
 
@@ -117,7 +125,7 @@ cyber-only gate; the quality corpora are not in their training data.
 ## Conformance
 
 ```text
-test_glp_v5.py       12 tests OK
+test_glp_v5.py       17 tests OK (v5 + v7)
 test_glp.py          23 tests OK
 test_gate.py         11 tests OK
 ```

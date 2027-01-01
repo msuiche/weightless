@@ -542,12 +542,13 @@ def _v5_canonical_hash(tensors: dict[str, np.ndarray]) -> str:
 
 def load_glp_vector(path: str,
                     hook: str = "residual_stream_post_layer") -> GLPVector:
-    """Load and validate a v1-v5 GLP file as a :class:`GLPVector`.
+    """Load and validate a v1-v7 GLP file as a :class:`GLPVector`.
 
-    This is the canonical v5 reader used by the reference Transformers lane.
-    It is deliberately stricter than the legacy :func:`load_control_vector`:
-    v5 modes return targets, basis matrices and gates instead of only the
-    direction stack, so an applier cannot silently apply v4 math to a v5 file.
+    This is the canonical v5/v7 reader used by the reference Transformers
+    lane. It is deliberately stricter than the legacy
+    :func:`load_control_vector`: v5 and v7 modes return targets and basis
+    matrices instead of only the direction stack, so an applier cannot
+    silently apply v4 math to a v5/v7 file.
     """
     meta, tensors = read_gguf_cvec(path)
     mode = meta.get("glp.mode")
@@ -555,10 +556,10 @@ def load_glp_vector(path: str,
         raise ValueError(
             f"{path}: no glp.mode. Refusing to guess between add and project.")
     version = _int_meta(meta, "glp.spec_version", 1)
-    if version < 1 or version > 5:
+    if version < 1 or version > 7:
         raise ValueError(
             f"{path}: glp.spec_version={meta.get('glp.spec_version')!r} is "
-            f"not implemented by this reader (1..5 are)")
+            f"not implemented by this reader (1..7 are)")
 
     file_hook = meta.get("glp.hook_point")
     if file_hook != hook:
@@ -576,6 +577,13 @@ def load_glp_vector(path: str,
             f"(file declares {version})")
     if mode not in ("project", "add", "set", "basis"):
         raise ValueError(f"{path}: glp.mode={mode!r} is not implemented")
+    if version == 7 and mode not in ("set", "basis"):
+        raise ValueError(
+            f"{path}: v7 requires glp.mode set or basis (got {mode!r})")
+    if version == 7 and any(n.startswith("gate.") for n in tensors):
+        raise ValueError(
+            f"{path}: v5 gate tensors are not valid in v7; use v6 "
+            f"gate.<L> metadata only when the reader implements it")
 
     enabled = _bool_meta(meta, "glp.enabled", True)
     gate = str(meta.get("glp.gate", "none") or "none").lower()
@@ -589,6 +597,20 @@ def load_glp_vector(path: str,
     if gate == "none" and "glp.gate.activation" in meta:
         raise ValueError(
             f"{path}: glp.gate.activation without glp.gate=linear is fatal")
+    if version == 7 and gate != "none":
+        raise ValueError(
+            f"{path}: glp.gate is v5-only; v7 uses v6 gate.<L> keys")
+    _V6_KEYS = {
+        "glp.response_knee", "glp.layer_knees", "glp.gate_layer",
+        "glp.gate_bias", "glp.gate_scope", "glp.gate_activation_default",
+        "glp.mod_layer", "glp.mod_bias", "glp.mod_scope",
+        "glp.apply_scope", "glp.preserve_norm",
+    }
+    if version == 7 and (_V6_KEYS & set(meta) or any(
+            n.startswith(("gate.", "mod.")) for n in tensors)):
+        raise ValueError(
+            f"{path}: v6 gate/mod tensors are not implemented by this v7 "
+            f"reference lane")
     if hook == "hc_fold_pre_engram":
         raise ValueError(f"{path}: v5 modes are not valid at an hc fold site")
     if meta.get("glp.clamp", "none") not in ("none", ""):
@@ -599,8 +621,10 @@ def load_glp_vector(path: str,
                          f"by this v5 reference lane")
 
     if mode in ("set", "basis"):
-        if version != 5:
-            raise ValueError(f"{path}: {mode} requires glp.spec_version 5")
+        if version not in (5, 7):
+            raise ValueError(
+                f"{path}: {mode} requires glp.spec_version 5 or 7 "
+                f"(file declares {version})")
         if meta.get("glp.stream_convention") not in (None, "", "mean"):
             raise ValueError(
                 f"{path}: {mode} requires stream_convention mean")

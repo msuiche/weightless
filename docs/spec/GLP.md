@@ -4,9 +4,9 @@
 |---|---|
 | Original author and editor | Matt Suiche ([@msuiche](https://x.com/msuiche)) |
 | Status | Living specification |
-| Current format | **v5** (`glp.spec_version = 5`) · [Version history](#version-history) · [Implementations](#implementations) |
+| Current format | **v7** (`glp.spec_version = 7`) · [Version history](#version-history) · [Implementations](#implementations) |
 | First internal draft in Weightless | [2026-08-17](https://github.com/msuiche/weightless/commit/1acea8d853c1e1fa07f2f9d73ae68832b1eb58ef) |
-| Last updated | 2026-12-23 |
+| Last updated | 2027-01-01 |
 | Contributors | [Thireus](https://github.com/msuiche/weightless/pull/4) (SGLang integration notes), [TysAIs](https://github.com/msuiche/weightless/pull/29) (tool-calling and finish-reason checks), [Duncan Ogilvie (@mrexodia)](https://github.com/msuiche/weightless/pull/38) (v4) |
 | Canonical specification | [weightle.ss/spec](https://weightle.ss/spec/) · [Markdown source](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) |
 | Discussion | [Weightless issues](https://github.com/msuiche/weightless/issues) |
@@ -29,11 +29,11 @@ the name.
 
 ## Version history
 
-GLP v1 through v5 use [GGUF v3](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md#file-structure)
+GLP v1 through v7 use [GGUF v3](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md#file-structure)
 to store metadata and tensors. The GGUF header tells a reader how to read
 the bytes. The `glp.spec_version` metadata tells it how to interpret and
-apply the tensors. For example, a GLP v5 file has `3` in the GGUF version
-field and `5` in `glp.spec_version`.
+apply the tensors. For example, a GLP v7 file has `3` in the GGUF version
+field and `7` in `glp.spec_version`.
 
 | Format | Date | Revision author | What changed |
 |---|---|---|---|
@@ -42,6 +42,8 @@ field and `5` in `glp.spec_version`.
 | [v3](https://github.com/msuiche/weightless/commit/c435392d53b0c61b08617caab0ebdbddd0399f4e) | 2026-10-29 | Matt Suiche | Defined `hc_fold_pre_engram` for multi-copy streams, including the layer mapping, projection of the mean and paired attention writer. |
 | [v4](https://github.com/msuiche/weightless/pull/38) | 2026-12-15 | Duncan Ogilvie | Added half-space clamping, explicit stream conventions and oblique projection with separate read probes and optional layer biases. Extended hashing and prefix-cache requirements. |
 | v5 | 2026-12-23 | This proposal | Added parameterized strength (`set`), basis composition (`basis`), linear gates on every v5 mode, `glp.enabled`, producer calibration, and the v5 naming, hashing and prefix-cache rules. |
+| [v6](https://github.com/msuiche/weightless/pull/52) | 2026-12-28 | Duncan Ogilvie | Response knee, prompt-latched `gate.<L>`, and per-token `mod.<L>` controls. This branch does not implement them; v7 reserves their names and fails closed when they are present. |
+| v7 | 2027-01-01 | This proposal | Additive family integration: `set`/`basis` under `spec_version = 7`, explicit applicability rules against v5 and v6, and a fail-closed boundary for controls this reference does not implement. |
 
 Matt Suiche [named the format GLP](https://github.com/msuiche/weightless/commit/78e98b9caa8e0e212e84c632a65bc286d911200a)
 on August 22, five days after the internal draft. For v4, Suiche [drafted the initial changes](https://github.com/msuiche/weightless/pull/35)
@@ -173,8 +175,8 @@ applier decides where a distributed file takes effect, so match the applier.
 
 | key | type | meaning |
 |---|---|---|
-| `glp.mode` | string | `project`, `add`, `set`, or `basis`. **Fatal if unrecognised.** v5 files **must** carry it; for v1-v4, absence means `add`. |
-| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*); `4` when the file carries `glp.clamp`, `glp.stream_convention`, `probe.*` or `glp.layer_biases` (see *Half-space clamping* and *Oblique projection*); `5` when the file carries `glp.enabled`, `glp.gate*`, `target.*`, `basis.*` or `gate.*`, or uses `set`/`basis` (see *Parameterized strength*, *Basis composition* and *File-side gate*). |
+| `glp.mode` | string | `project`, `add`, `set`, or `basis`. **Fatal if unrecognised.** v5/v7 files **must** carry it; for v1-v4, absence means `add`. v7 is `set` or `basis` only. |
+| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*); `4` when the file carries `glp.clamp`, `glp.stream_convention`, `probe.*` or `glp.layer_biases` (see *Half-space clamping* and *Oblique projection*); `5` for the v5 `set`/`basis` lane; `7` for the additive family variant (see *v7: additive family integration*). The version is chosen by the highest semantic feature the file uses, not by the producer's preference. |
 
 `glp.spec_version` is deliberately distinct from `general.version`:
 `general.version` says *which build of this vector*, `spec_version` says *which
@@ -649,6 +651,72 @@ Posterior/per-dimension gates, `gate.hard`, `gate.scope`, `gate.phase`,
 `budget`/trajectory gates, logits sites, rotation, SAE/provider modes, per-head
 sites, and reader-side centered rank-k are not v5.
 
+### v7: additive family integration (spec_version 7)
+
+v7 exists so the v5 `set`/`basis` math can coexist with the active v5 and v6
+proposals without redefining either one. It is **additive**: a v1–v6 reader
+keeps its current behaviour, and a v7 file is rejected by a reader that only
+declares v1–v6. A v7 file **must** carry `glp.mode = set` or `basis`; it
+reuses the v5 tensor names unchanged:
+
+```
+glp.spec_version = 7
+glp.mode         = set | basis
+target.* | basis.Q.*, basis.V.*, basis.target.*, basis.mix.*
+```
+
+The v7 value is not a new operation. The operation is the v5 `set`/`basis`
+math above; v7 is the version a file uses when it is produced for the combined
+family rather than for the pre-integration v5 lane.
+
+**Applicability matrix.** A v7 reader must fail closed on a combination it
+does not implement; it may not ignore the key and silently apply the base
+operation.
+
+| feature | `set` | `basis` | `project` / `add` |
+|---|---|---|---|
+| v5 target math | required | required | n/a |
+| `glp.gate = linear` | **forbidden** | **forbidden** | v5 only |
+| v6 `gate.<L>` / `mod.<L>` | reserved, not in this reference | reserved, not in this reference | v6 only |
+| `response_knee` | **forbidden** | **forbidden** | v6 only |
+| `preserve_norm` | **forbidden** by default | opt-in only; target is then pre-norm | v5/v6 |
+| `apply_scope` | allowed | allowed | v5/v6 |
+| producer calibration | required | required | v5/v6 |
+
+The forbidden rows are semantic, not implementation choices. `preserve_norm`
+after `set` changes the requested coordinate; `response_knee` is a nonlinear
+function of the coefficient and makes the coordinate inexact. A v7 file that
+needs either must state the target as pre-norm or pre-knee, and a reader that
+cannot enforce that order must refuse.
+
+`glp.gate` is the v5 file-side gate. v7 does **not** carry a second gate
+namespace: a v7 file uses v6's `gate.<L>` when it needs request or
+prompt-latched gating, and a v7 reader that does not implement v6 gates must
+reject the file rather than treat the gate as absent.
+
+`glp.enabled = false` remains the file-wide no-op. `alpha = 0` remains the
+midpoint for `set`/`basis`, not a no-op. Every target, basis, gate and scale
+value is finite.
+
+**v7 reference boundary.** This revision's `glp.py` / Transformers lane
+implements v7 `set` and `basis`. It does not implement v6 `gate.<L>`,
+`mod.<L>`, `response_knee`, `preserve_norm`, or `apply_scope`; a v7 file that
+carries those keys is rejected with a version/feature error. The v7 demo
+therefore uses `basis` with no gate; that is a valid v7 file, not a v5 file
+with a different version tag.
+
+**Target order.** The reference order is:
+
+1. select rows for `apply_scope` when the reader implements it;
+2. read the projection;
+3. solve the `set`/`basis` displacement;
+4. apply `gate`/`mod` when the reader implements v6;
+5. apply `preserve_norm` only if the file declares a pre-norm target;
+6. write the result.
+
+A reader that applies norm restoration after an exact `set` target has
+implemented a different operation and must not claim the target.
+
 ### Multi-copy streams and the fold site (spec_version 3)
 
 Hyper-connection (hc) architectures — DeepSeek-V4.1, GLM-5.3, Hy4 — do not
@@ -891,6 +959,19 @@ A conforming reader **must**:
     may treat it as unsteered for caching.
 25. v4 rule 10 applies to `add`/`project`. For `set`/`basis`, `alpha = 0` is the
     midpoint; use `glp.enabled = false` for a no-op.
+26. For v7: require `glp.spec_version = 7`, `glp.mode = set|basis`, the v5
+    tensor names and validation above, and the applicability matrix in
+    *v7: additive family integration*. Reject `glp.gate` and `response_knee`
+    with a v7 file. A v7 reader that does not implement v6 `gate.<L>` /
+    `mod.<L>` must reject those tensors, not ignore them. A v7 file that
+    declares `preserve_norm` must also declare its target as pre-norm; a
+    reader must not restore the norm after an exact target and still claim the
+    target coordinate.
+27. For v7 files, include `spec_version = 7`, the v5 tensor bytes and names,
+    `glp.enabled`, and any implemented v6 control metadata in the KV
+    prefix-cache salt. A v5 and a v7 file with the same tensors are not
+    interchangeable cache entries unless the reader computes the same
+    operation.
 
 (6) is easy to miss because the existing loader sums across `--control-vector`
 arguments unconditionally, and the sum of two unit directions is not a unit
@@ -1205,7 +1286,7 @@ layer-0 fit fails the shuffled-label null).
 
 ## Producer calibration
 
-A v5 file is a set of claims. Calibrate it before publishing; conformance is
+A v5 or v7 file is a set of claims. Calibrate it before publishing; conformance is
 not calibration.
 
 Collect:

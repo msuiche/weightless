@@ -307,5 +307,73 @@ class V5ApplyTests(unittest.TestCase):
                                        atol=1e-5))
 
 
+@unittest.skipIf(torch is None, "torch/numpy not installed")
+class V7ReaderTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.model = _FakeModel(hidden=3)
+
+    def write(self, meta, tensors):
+        p = os.path.join(self.tmp.name, "v7.glp")
+        glpfiles.write_gguf(p, meta, tensors)
+        return p
+
+    def test_v7_basis_loads_and_applies(self):
+        meta = _meta("basis", [0], **{
+            "glp.spec_version": "7", "glp.rank": 2,
+            "glp.orthonormal": "true"})
+        tensors = _basis_tensors(
+            0, [[1, 0, 0], [0, 1, 0]], [3, -1], [0, 0], mix=[1, 0])
+        p = self.write(meta, tensors)
+        vec = glp.load_vector(p)
+        self.assertEqual(vec.version, 7)
+        with glp.apply_glp(self.model, p, alpha=1.0):
+            got = self.model(torch.tensor([[1.0, 2.0, 3.0]]))[0]
+        self.assertTrue(torch.allclose(
+            got, torch.tensor([3.0, 2.0, 3.0]), atol=1e-5), f"{got}")
+
+    def test_v7_rejects_v5_file_gate(self):
+        meta = _meta("set", [0], **{
+            "glp.spec_version": "7", "glp.gate": "linear",
+            "glp.gate.activation": "sigmoid"})
+        tensors = {
+            "direction.0": (np.asarray([1.0, 0.0, 0.0], dtype=np.float32), 0),
+            **_set_tensors(0, 3.0, -1.0),
+            "gate.w.0.0": (np.asarray([1.0, 0.0, 0.0],
+                                      dtype=np.float32), 0),
+            "gate.b.0.0": (np.asarray([0.0], dtype=np.float32), 0),
+        }
+        with self.assertRaisesRegex(ValueError, "v5 gate tensors"):
+            glp.load_vector(self.write(meta, tensors))
+
+    def test_v6_cannot_carry_set(self):
+        meta = _meta("set", [0], **{"glp.spec_version": "6"})
+        tensors = {
+            "direction.0": (np.asarray([1.0, 0.0, 0.0], dtype=np.float32), 0),
+            **_set_tensors(0, 3.0, -1.0),
+        }
+        with self.assertRaisesRegex(ValueError, "5 or 7"):
+            glp.load_vector(self.write(meta, tensors))
+
+    def test_v7_requires_set_or_basis(self):
+        meta = _meta("add", [0], **{"glp.spec_version": "7"})
+        tensors = {
+            "direction.0": (np.asarray([1.0, 0.0, 0.0], dtype=np.float32), 0),
+        }
+        with self.assertRaisesRegex(ValueError, "set or basis"):
+            glp.load_vector(self.write(meta, tensors))
+
+    def test_v7_rejects_unimplemented_v6_controls(self):
+        meta = _meta("set", [0], **{
+            "glp.spec_version": "7", "glp.apply_scope": "decode_only"})
+        tensors = {
+            "direction.0": (np.asarray([1.0, 0.0, 0.0], dtype=np.float32), 0),
+            **_set_tensors(0, 3.0, -1.0),
+        }
+        with self.assertRaisesRegex(ValueError, "v6"):
+            glp.load_vector(self.write(meta, tensors))
+
+
 if __name__ == "__main__":
     unittest.main()
