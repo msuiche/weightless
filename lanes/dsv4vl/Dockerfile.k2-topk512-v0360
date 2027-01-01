@@ -1,0 +1,12 @@
+# k2-topk512 rebuild: vLLM v0.36.0 (arm64) plus the msuiche flashinfer
+# sm121-dsv4-prefill-topk512 backport. Build steps are in
+# lanes/dsv4vl/README.md.
+FROM vllm/vllm-openai@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+
+COPY dist/flashinfer_python-0.6.18-py3-none-any.whl /tmp/
+
+# flashinfer-jit-cache must be uninstalled before the backport wheel lands.
+RUN pip uninstall -y flashinfer-jit-cache || true \
+ && pip uninstall -y flashinfer-python || true \
+ && pip install /tmp/flashinfer_python-0.6.18-py3-none-any.whl \
+ && rm /tmp/flashinfer_python-0.6.18-py3-none-any.whl

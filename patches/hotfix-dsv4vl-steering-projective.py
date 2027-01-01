@@ -1,51 +1,26 @@
 #!/usr/bin/env python3
-"""Hotfix: projective activation steering (DSpark) for the DeepSeek-V4
-day-0 VL image.
+"""Hotfix: projective activation steering (DSpark) for the VL DeepSeek-V4
+image.
 
 Same injected code as patches/hotfix-dsv4-steering-projective.py (the
-Anemll 0.1.1 / vLLM 0.25.2 lane), re-anchored and re-verified against the
-day-0 tree: vLLM 0.28.1rc1.dev137+g5ab628dd1 (the
-``vllm/vllm-openai:deepseekv4-flash-vision`` image and derivatives such as
-``vllm-upstream-vision:k2-topk512``). The four anchors match that tree
-verbatim and each is unique; the VL wrapper's construction path is covered
-because ``DeepseekV4ForConditionalGeneration`` builds its language model
-with ``init_vllm_registered_model(..., architectures=["DeepseekV4ForCausalLM"])``,
-whose ``.model`` is the same ``DeepseekV4Model`` this file patches.
+Anemll 0.1.1 / vLLM 0.25.2 lane), re-anchored for vLLM 0.36.0 -- the
+``vllm-upstream-vision:k2-topk512`` image. Its verification is the
+TREE_VERSION marker plus the anchor checks in
+tests/structure/test-dsv4vl-hotfix-structure.py.
 
     h <- h - alpha * (h . d_hat) d_hat
 
-on the FFN writer output, pre-fold (``ffn_out``, the pending write the
-decoder layer returns before the mHC fold lands in the next layer's fused
-post/pre call). layers/alpha/vector gated by env:
+on the FFN writer output, pre-fold. layers/alpha/vector gated by env:
 
     WEIGHTLESS_STEER_PATH    .gguf (spec-conformant cvec) or .pt {layer: tensor}
     WEIGHTLESS_STEER_ALPHA   float, default 1.0 in code; the Vision-Exp
                                GLP-29 lane pins 1.0 (the vector's alpha_default)
     WEIGHTLESS_STEER_LAYERS  optional comma list restricting layer ids
 
-Hook-site verification on THIS tree (2026-09-21, source read at
-5ab628dd1): ``DeepseekV4DecoderLayer.forward`` ends ``x = self.ffn(...)``;
-``return x, residual, post_mix, res_mix`` — the FFN write leaves the layer
-UNFOLDED, and the next layer's ``mhc_fused_post_pre_tilelang`` performs
-the fold. The model loop's ``hidden_states`` between iterations is
-therefore the pending FFN write, the same deferred-fold convention the
-Anemll 0.25.2 tree has (there verified by shape probe). The actual
-residual streams are only reconstructed at aux-capture and after the last
-layer via ``mhc_post_tilelang``. So the one implemented hook stays
-``ffn_out_pre_residual``, a ``residual_stream_post_layer`` vector file is
-the mismatch case (fails closed), and the matching vector for the
-Vision-Exp lane is the ``-ffn`` relabel of the GLP-29 file — the original
-residual-site GGUF is refused by the loader below. Vectors captured at
-the residual and applied here are transferred vectors: legal, but
-``glp.derived_at`` must then differ from ``glp.hook_point`` and the
-loader warns loudly.
-
 Loader/patcher mechanics are identical to the Anemll-lane file (embedded
-GGUF v3 reader — the day-0 image also lacks the ``gguf`` package —,
-glp.mode enforced, direction.0 rejected, layer-id cross-check, dense
-zero-padded _steer_stack, unconditional per-layer apply, alpha as a
-tensor buffer; the injected comments document which of those were
-measured failure modes on the v0.27 line).
+GGUF v3 reader, glp.mode enforced, direction.0 rejected, layer-id
+cross-check, dense zero-padded _steer_stack, unconditional per-layer
+apply, alpha as a scale).
 
 Failure semantics (fail-closed where it matters):
 
@@ -59,7 +34,7 @@ Failure semantics (fail-closed where it matters):
   model) re-raise: the engine boot dies rather than serving unsteered.
 
 Patches
-/usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4/nvidia/model.py
+/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v4/nvidia/model.py
 in-place inside the container (called from the compose entrypoint before
 ``exec vllm serve``). Idempotent: re-applying is a no-op once the marker
 is present. ``--status`` reports state; ``--check`` validates the vector
@@ -72,9 +47,10 @@ import sys
 # Overridable for dry-runs against a copy of model.py outside the container.
 P = Path(os.environ.get(
     "WEIGHTLESS_STEERING_MODEL_PY",
-    "/usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4/nvidia/model.py",
+    "/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v4/nvidia/model.py",
 ))
 MARK = "# [steering-hotfix] projective activation steering (DSpark)"
+TREE_VERSION = "0.36.0"
 
 # ---------------------------------------------------------------------------
 # Injected source: minimal GGUF reader + spec-conformant cvec loader.
@@ -340,8 +316,8 @@ MODULE_BLOCK = (
     + GGUF_SRC
 )
 
-# __init__ tail block + _load_steering method, injected between the
-# _mtp_hidden_buffer else-branch and embed_input_ids.
+# __init__ tail block + _load_steering method, injected immediately before
+# embed_input_ids.
 INIT_BLOCK = '''\
 
         # ---- projective activation steering ---------------------------------
@@ -512,31 +488,31 @@ REPLACEMENT_IMPORT = (
 )
 
 ANCHOR_MODULE = (
-    "from vllm.v1.worker.ubatching import dbo_current_ubatch_id\n"
+    "from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer\n"
 )
 REPLACEMENT_MODULE = ANCHOR_MODULE + MODULE_BLOCK
 
+# v0.36.0: __init__ ends with the jit_warmup block, then embed_input_ids.
+# INIT_BLOCK (the __init__ tail + _load_steering) is inserted immediately
+# before embed_input_ids.
 ANCHOR_INIT = (
-    "        else:\n"
-    "            self._mtp_hidden_buffer = None\n"
-    "\n"
-    "    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:"
+    "    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:\n"
+    "        return self.embed_tokens(input_ids)"
 )
 REPLACEMENT_INIT = (
-    "        else:\n"
-    "            self._mtp_hidden_buffer = None\n"
-    + INIT_BLOCK
+    INIT_BLOCK
     + "\n"
-    "    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:"
+    "    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:\n"
+    "        return self.embed_tokens(input_ids)"
 )
 
 ANCHOR_FORWARD = (
-    "                residual,\n"
+    "                reuse_residual=True,\n"
     "            )\n"
     "            if idx + 1 in self.aux_hidden_state_layers:"
 )
 REPLACEMENT_FORWARD = (
-    "                residual,\n"
+    "                reuse_residual=True,\n"
     "            )\n"
     + FORWARD_BLOCK
     + "            if idx + 1 in self.aux_hidden_state_layers:"

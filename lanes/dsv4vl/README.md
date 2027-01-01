@@ -4,7 +4,7 @@ Vision-capable serving of DeepSeek-V4-Flash-Vision-Exp on 2x DGX Spark
 (GB10, SM121, TP=2 over RoCE). This is the VL counterpart of lane 11:
 lane 11 serves the vision-**stripped** text tree on the Anemll 0.25.2
 image; this lane serves the **unstripped** checkpoint (hub snapshot
-`6821d6ad`, FP8) with the vision tower live, on the day-0 VL image.
+`6821d6ad`, FP8) with the vision tower live, on a vLLM 0.36.0 image.
 
 ## Why the files live here
 
@@ -21,10 +21,9 @@ the lane of record.
 
 ## The image
 
-`vllm-upstream-vision:k2-topk512` — `vllm-upstream-vision:phase1` (day-0
-`vllm/vllm-openai:deepseekv4-flash-vision` + the phase-1 L-layers, incl.
-the b12x package) with flashinfer-python 0.6.18 replaced by the
-dual-prefill topk 192/256/512 backport
+`vllm-upstream-vision:k2-topk512` — a vLLM v0.36.0 arm64 rebuild
+(`vllm/vllm-openai@sha256:690e6f53...`) with flashinfer-python 0.6.18
+replaced by the dual-prefill topk 192/256/512 backport
 ([msuiche/flashinfer@sm121-dsv4-prefill-topk512](https://github.com/msuiche/flashinfer/tree/sm121-dsv4-prefill-topk512)).
 Without the backport, VL prefill dies at warmup
 (`Unsupported sparse-MLA prefill configuration: ... topk=512`) because the
@@ -37,30 +36,28 @@ Rebuild (on the head, CPU-only):
 ```sh
 git clone --branch sm121-dsv4-prefill-topk512 https://github.com/msuiche/flashinfer ~/flashinfer-sm121/src
 # build the wheel + precompile the sparse_mla_sm120 module for 12.1a
-# inside the day-0 image, then:
-docker build -f lanes/upstream-vision/Dockerfile.k2-flashinfer-topk512 \
-  -t vllm-upstream-vision:k2-topk512 ~/flashinfer-sm121
+# inside the v0.36.0 base image, output dist/flashinfer_python-0.6.18-...whl
+docker build -f lanes/dsv4vl/Dockerfile.k2-topk512-v0360 \
+  -t vllm-upstream-vision:k2-topk512 ~/flashinfer-sm121/src
 docker save vllm-upstream-vision:k2-topk512 | ssh <worker> docker load
 ```
 
-The exact, fail-closed procedure (AOT swap — required, because
-`JitSpecNvcc.try_load()` returns the stock flashinfer-jit-cache artifact
-unconditionally) is in dspark-fork `lanes/upstream-vision/Dockerfile.k2-flashinfer-topk512`
-+ `verify-k2-flashinfer-topk512.py`; the build aborts unless the patched
-dispatch, the TK=512 kernel symbol, and the post-swap sha256 all verify.
+The Dockerfile uninstalls flashinfer-jit-cache before the backport wheel:
+`JitSpecNvcc.try_load()` otherwise returns the stock prebuilt artifact
+unconditionally instead of freshly compiled code.
 
 ## Steering
 
 `patches/hotfix-dsv4vl-steering-projective.py` — bind-mounted by the
 compose and executed in the entrypoint before `exec vllm serve`
 (`|| exit 1`). Same injected code as the Anemll-lane hotfix (the
-structure test byte-compares them); the four anchors were re-verified
-against the day-0 tree at vLLM `5ab628dd1`, where the model loop carries
-the pending FFN write between layers (fold deferred to the next layer's
-`mhc_fused_post_pre_tilelang`) — the same deferred-fold convention as the
-0.25.2 tree, so the hook stays `ffn_out_pre_residual` and the served
-vector is the `-ffn` relabel of the GLP-29 Vision-Exp cvec (the original
-residual-site file is refused by the loader). α=1.0, L10–38.
+structure test byte-compares it); only the tree anchors differ, and the
+test compares them only when both hotfixes share a `TREE_VERSION`. Target
+tree is vLLM v0.36.0, where the model loop carries the pending FFN write
+between layers (fold deferred to a later layer's
+`mhc_fused_post_pre_tilelang`); the hook stays `ffn_out_pre_residual` and
+the served vector is the `-ffn` relabel of the GLP-29 Vision-Exp cvec
+(the residual-site file is refused by the loader). α=1.0, L10–38.
 
 The VL wrapper's construction path is covered:
 `DeepseekV4ForConditionalGeneration` builds its language model via
@@ -90,10 +87,11 @@ spec support lands.
 
 ## Validation record
 
-- 2026-09-20 (K4 window): the day-0 VL boot this lane productizes passed
-  warmup through the backported TK=512 dual prefill and
-  `vision_smoke_probe` went green (image tokens 315∈[314,317] and
-  111∈[110,113] on the controlled grids, image+text mix, text-only
-  regression, 2-way concurrency).
-- 2026-09-21 (L6 window): steering A/B + vision smoke under steering —
-  see CHANGELOG.
+The v0.36.0 retarget is not boot-verified yet. The previous evidence
+applied to the day-0 tree and does not carry over: the anchor sites,
+python path (3.14), and the `embed_input_ids`/`reuse_residual` fold site
+all differ on v0.36.0. The anchors are checked only by the structure
+test against an identical tree; a reference v0.36.0 `model.py` is needed
+to confirm the PATCHES target. Run the lane's launcher
+(`start-dsv4-vl-dspark.sh`) on the dspark pair and confirm warmup +
+steering-active gate + smoke before trusting this lane.
