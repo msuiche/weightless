@@ -71,6 +71,7 @@ P = Path(os.environ.get(
     "/usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4/nvidia/model.py",
 ))
 MARK = "# [steering-hotfix] projective activation steering (DSpark)"
+TREE_VERSION = "0.25.2"
 
 # ---------------------------------------------------------------------------
 # Injected source: minimal GGUF reader + spec-conformant cvec loader.

@@ -50,10 +50,15 @@ ANEMLL_HOTFIX = REPO / "patches/hotfix-dsv4-steering-projective.py"
 
 PER_LAYER_TARGETS = ("self._steer_dirs[layer_id]", "_GLP_HOOK_DIRS[layer_id]")
 SPEC_TOKENS = ("glp.mode", "ffn_out_pre_residual", "direction.0")
-SHARED_BLOCKS = ("MARK", "GGUF_SRC", "MODULE_BLOCK", "INIT_BLOCK", "FORWARD_BLOCK",
-                 "ANCHOR_IMPORT", "REPLACEMENT_IMPORT", "ANCHOR_MODULE",
-                 "REPLACEMENT_MODULE", "ANCHOR_INIT", "REPLACEMENT_INIT",
-                 "ANCHOR_FORWARD", "REPLACEMENT_FORWARD")
+# Injected steering code — tree-independent, must stay byte-identical between the
+# VL and Anemll lanes regardless of the vLLM tree each targets.
+SHARED_CODE_BLOCKS = ("MARK", "GGUF_SRC", "MODULE_BLOCK", "INIT_BLOCK",
+                      "FORWARD_BLOCK", "ANCHOR_IMPORT", "REPLACEMENT_IMPORT")
+# Anchor sites — tree-specific (the hook positions differ per vLLM tree). Only
+# compared when both hotfixes declare the same TREE_VERSION.
+TREE_ANCHORS = ("ANCHOR_MODULE", "REPLACEMENT_MODULE", "ANCHOR_INIT",
+                "REPLACEMENT_INIT", "ANCHOR_FORWARD", "REPLACEMENT_FORWARD")
+TREE_VERSION = "TREE_VERSION"
 
 
 def extract_strings(tree: ast.AST) -> dict:
@@ -157,10 +162,17 @@ def main(ref_model: pathlib.Path | None) -> int:
           "anchors-missing + WEIGHTLESS_STEER_PATH fails closed")
     check("already applied" in src, "re-apply is a no-op marker")
 
-    # 5. drift guard: injected blocks byte-identical to the Anemll-lane hotfix
+    # 5. drift guard: injected steering code byte-identical to the Anemll-lane
+    #    hotfix (always); tree-specific anchor sites identical only when both
+    #    hotfixes declare the same TREE_VERSION.
     try:
         anemll_blocks = extract_strings(ast.parse(ANEMLL_HOTFIX.read_text()))
-        for name in SHARED_BLOCKS:
+        for name in SHARED_CODE_BLOCKS + TREE_ANCHORS:
+            same_tree = blocks.get(TREE_VERSION) == anemll_blocks.get(TREE_VERSION)
+            if name in TREE_ANCHORS and not same_tree:
+                print(f"  [SKIP] {name} differs across trees — anchor identity "
+                      "checked only on a shared vLLM tree")
+                continue
             check(blocks.get(name) == anemll_blocks.get(name),
                   f"{name} identical to the Anemll-lane hotfix")
     except (OSError, SyntaxError) as exc:
