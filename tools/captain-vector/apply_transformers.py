@@ -21,6 +21,7 @@ decoder-layer attribute paths works.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 
@@ -65,6 +66,21 @@ def _load(gguf_path):
                              "subspace")
         dirs[L] = torch.stack([js[j] for j in sorted(js)])
     return meta, dirs
+
+
+def _load_canonical(gguf_path):
+    """Load through the canonical v5 reader, not the legacy v4 parser."""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))
+    path = os.path.join(root, "plugins", "vllm", "weightless_steer",
+                        "container.py")
+    spec = importlib.util.spec_from_file_location("_glp_container_v5", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot locate the canonical GLP container reader")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_glp_container_v5"] = mod
+    spec.loader.exec_module(mod)
+    return mod.load_glp_vector(gguf_path)
 
 
 def load_directions(gguf_path):
@@ -129,6 +145,97 @@ def _hidden_size(model):
     if cfg is None:
         raise RuntimeError("model has no .config; cannot check the hidden size")
     return int(getattr(getattr(cfg, "text_config", cfg), "hidden_size"))
+
+
+def _v5_gate_values(t, vector, layer):
+    """Per-token gate scores for one steered layer, or None."""
+    if vector.gate_w is None:
+        return None
+    W = vector.gate_w[layer].to(device=t.device, dtype=t.dtype)
+    b = vector.gate_b[layer].to(device=t.device, dtype=t.dtype)
+    z = t @ W.T + b
+    if vector.gate_activation == "sigmoid":
+        return torch.sigmoid(z)
+    if vector.gate_activation == "relu":
+        return torch.relu(z)
+    return z
+
+
+def _v5_targets(vector, layer, alpha):
+    a = (alpha if isinstance(alpha, torch.Tensor)
+         else torch.as_tensor(alpha, dtype=torch.float32))
+    a = a.to(dtype=torch.float32)
+    p = vector.targets_pos[layer].to(device=a.device, dtype=torch.float32)
+    n = vector.targets_neg[layer].to(device=a.device, dtype=torch.float32)
+    return ((1.0 + a) / 2.0) * p + ((1.0 - a) / 2.0) * n
+
+
+def _apply_v5(t, vector, layer, alpha):
+    """Apply one v5 layer operation in FP32; return t in its original dtype."""
+    out_dtype = t.dtype
+    out_shape = t.shape
+    h = t.float()
+    if h.dim() > 2:
+        h = h.reshape(-1, out_shape[-1])
+    D = vector.directions[layer].to(device=t.device, dtype=torch.float32)
+    a = vector.alphas(layer, alpha).to(device=t.device)
+    g = _v5_gate_values(h, vector, layer)
+
+    if vector.mode == "project":
+        c = h @ D.T
+        if g is not None:
+            c = c * g
+        h = h - (c * a.unsqueeze(0)) @ D
+        return h.reshape(out_shape).to(out_dtype)
+
+    if vector.mode == "add":
+        # v1-v4 add is alpha * layer_scale * d; v5 keeps the same arithmetic
+        # when alpha_default is present, and g multiplies it when gated.
+        scale = a.unsqueeze(0)
+        if g is not None:
+            scale = scale * g
+        h = h + scale @ D
+        return h.reshape(out_shape).to(out_dtype)
+
+    if vector.mode == "set":
+        target = _v5_targets(vector, layer, a).to(device=t.device)
+        q = h @ D.T
+        coeff = target.unsqueeze(0) - q
+        if g is not None:
+            coeff = coeff * g.clamp(0.0, 1.0)
+        G = D @ D.T
+        coeff = torch.linalg.solve(G, coeff.transpose(-1, -2)).transpose(-1, -2)
+        h = h + coeff @ D
+        return h.reshape(out_shape).to(out_dtype)
+
+    if vector.mode == "basis":
+        Q = D
+        V = vector.basis_v[layer].to(device=t.device, dtype=torch.float32)
+        mix = vector.basis_mix[layer].to(device=t.device,
+                                         dtype=torch.float32)
+        target = _v5_targets(vector, layer, a).to(device=t.device)
+        q = h @ Q.T
+        z = torch.linalg.solve(V, q.transpose(-1, -2)).transpose(-1, -2)
+        z2 = (1.0 - mix).unsqueeze(0) * z + mix.unsqueeze(0) * target.unsqueeze(0)
+        dz = z2 - z
+        if g is not None:
+            dz = dz * g.clamp(0.0, 1.0)
+        G = Q @ Q.T
+        coeff = torch.linalg.solve(G, (V @ dz.transpose(-1, -2))).transpose(-1, -2)
+        h = h + coeff @ Q
+        return h.reshape(out_shape).to(out_dtype)
+
+    raise ValueError(f"unsupported v5 mode {vector.mode!r}")
+
+
+def _make_v5_hook(vector, layer, alpha, runtime_gate=None):
+    def hook(mod, args, out):
+        if runtime_gate is not None and not runtime_gate.fired:
+            return out
+        t, was_tuple = _cv.Adapter.unwrap(out)
+        return _cv.Adapter.rewrap(
+            _apply_v5(t, vector, layer, alpha), out, was_tuple)
+    return hook
 
 
 def _make_hook(D, alphas, gate=None):
@@ -210,7 +317,57 @@ class GLPSteering:
         return False
 
 
-def _attach(model, source, meta, dirs, alpha, gate=None):
+def _attach_vector(model, source, vector, alpha, gate=None):
+    """Register the v5 reference hooks."""
+    resolved_alpha = (alpha if alpha is not None
+                      else vector.meta.get("glp.alpha_default", 1.0))
+    if not isinstance(resolved_alpha, (list, tuple)):
+        resolved_alpha = float(resolved_alpha)
+    if not vector.enabled:
+        return GLPSteering(model, source, resolved_alpha,
+                           vector.directions, [], gate=gate)
+    hidden = _hidden_size(model)
+    for i, d in sorted(vector.directions.items()):
+        if d.shape[-1] != hidden:
+            raise ValueError(
+                f"direction.{i} has width {d.shape[-1]}, model hidden size "
+                f"is {hidden} -- this vector was not derived for this "
+                "checkpoint; refusing")
+    layers = _find_layers(model)
+    deep = max(vector.directions)
+    if deep >= len(layers):
+        raise ValueError(
+            f"direction.{deep} but the model has {len(layers)} decoder "
+            "layers -- refusing")
+    # v4 rule 10: alpha=0 is a no-op for add/project. For set/basis it is the
+    # target midpoint, not a no-op; only enabled=false is the no-op there.
+    if vector.mode in ("project", "add"):
+        base = (vector.meta.get("glp.alpha_default", 1.0)
+                if alpha is None else alpha)
+        if float(base) == 0.0:
+            return GLPSteering(model, source, 0.0, vector.directions, [],
+                               gate=gate)
+    handles = []
+    if gate is not None:
+        # Probe first, steer later. The probe hooks read the unsteered
+        # stream and set gate.fired for this pass.
+        for i in sorted(gate.probe_layers):
+            if i in vector.directions and i < gate.steer_from:
+                handles.append(layers[i].register_forward_hook(
+                    _make_probe_hook(gate, i, vector.directions[i][0])))
+        steer = {L: d for L, d in vector.directions.items()
+                 if L >= gate.steer_from}
+    else:
+        steer = vector.directions
+    handles += [
+        layers[L].register_forward_hook(
+            _make_v5_hook(vector, L, resolved_alpha, runtime_gate=gate))
+        for L in sorted(steer)]
+    return GLPSteering(model, source, resolved_alpha, vector.directions,
+                       handles, gate=gate)
+
+
+def _attach(model, source, meta, dirs, alpha, gate=None, vector=None):
     """Validate (meta, dirs) against the model and register the hooks.
 
     Split from attach_glp_steering so the safetensors lane (glp.py at the
@@ -226,6 +383,8 @@ def _attach(model, source, meta, dirs, alpha, gate=None):
     hidden size, layer ids past the model's depth, and rank > 1 without a
     verified orthonormal basis (per-direction alphas only commute on one).
     """
+    if vector is not None:
+        return _attach_vector(model, source, vector, alpha, gate=gate)
     mode = meta.get("glp.mode")
     if mode != "project":
         raise ValueError(
@@ -325,6 +484,24 @@ def attach_glp_steering(model, gguf_path, alpha=None, gate=None, span=None):
     """
     if span is not None and gate not in (None, "on", "off"):
         raise ValueError("span cannot be combined with automatic or custom gates")
+    import dataclasses
+    try:
+        vector = _load_canonical(gguf_path)
+    except ValueError:
+        vector = None
+    if vector is not None and vector.version >= 5:
+        if span is not None:
+            raise ValueError("span is not implemented for v5 files")
+        if gate == "off":
+            vector = dataclasses.replace(vector, enabled=False)
+            gate = None
+        elif gate == "auto":
+            gate = _gate_from_dirs(
+                {L: d[0] for L, d in vector.directions.items()})
+        elif gate in (None, "on"):
+            gate = None
+        return _attach(model, gguf_path, vector.meta,
+                       vector.directions, alpha, gate=gate, vector=vector)
     meta, dirs = _load(gguf_path)
     if span is not None:
         lo, hi = span
