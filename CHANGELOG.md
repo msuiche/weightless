@@ -18,6 +18,60 @@ linked from the version-history table.
   review records GLP-0005 (#51) and GLP-0006 (#52) without accepting them or
   changing the current v4 format.
 
+## 2026-12-27
+
+### Spec v6: smooth response knee, prompt-latched gate & per-token modulator (`@mrexodia`)
+- **`glp.response_knee` / `glp.layer_knees`** — smooth rational anti-overshoot
+  knee `c_eff = c * (c / (c + k))` applied after ReLU (`k >= 0.0`, `mode = project`),
+  suppressing benign `<think>` deliberation spikes quadratically near zero
+  without requiring a gate or request statefulness (up to 31× lower benign max
+  KL on `DeepSeek-V4.1-Flash-1017`).
+- **`gate.<L>` + `glp.gate_{layer,bias,beta,floor,ceil}`** — optional
+  container-native prompt-latched early-layer gate evaluated at token `T − 1`
+  **before** `direction.<L>` applies (allowing `L` to remain in the steered
+  layer range), snapping `< gate_floor` strictly to `0.0` (bit-identical stock
+  bypass) and `> gate_ceil` to `1.0`. Gated files require
+  `apply_scope = decode_only`, since a gate evaluated at `T − 1` cannot undo
+  earlier prefill edits. The gate layer must be at or before the first steered
+  layer, and fold-site engines must latch before both fold and companion writer.
+  Includes two-stage reasoning continuation
+  anchoring and multi-context L2-LogReg derivation guidance to avoid
+  system-prompt distribution shift (`shift3k = +0.04`, `AUC = 0.9992`, `0 vs 0`
+  prompt-injection parity on `triage6` and `core14`, `0.0000` coding/decision
+  drift).
+- **`mod.<L>` + `glp.mod_{biases,beta}`** — optional bounded `[0, 1]` per-token
+  sigmoid modulator at steered layers, usable either standalone (gate-free) or
+  stacked underneath `gate.<L>` for defense-in-depth without sign flips.
+- **Conformance items 16 & 19–22 & `spec_version = 6`:** fail-closed validation
+  for all v6 keys/tensors, finite modulator parameters, and rejection of orphan
+  gate/modulator metadata. Defines multi-copy gate/modulator reads and the exact
+  clamp → knee → gate/modulator → norm-restoration order. `content_sha256`
+  covers `direction.*`, `probe.*`, `gate.*`, and `mod.*`; `runtime_digest` also
+  includes all v6 parameters and the generation/unsplit-scoring mode. The graph
+  recipe uses the final effective coefficient for projection and zero-edit norm
+  guards.
+
+### Spec v5: apply scope (`decode_only`) & L2 norm preservation (#51, `@mrexodia`)
+- **`glp.apply_scope`** (`all` | `decode_only`, default `all`) — defines the
+  exact `steer_from_pos = T − 1` token boundary across generation, chunked
+  prefills (`eff_row0 = max(0, steer_from_pos − pos_before)`), and
+  teacher-forced logprobs so prompt positions `0..T−2` stay bitwise untouched
+  while `T − 1` (producing the first generated token's logits) and all decode
+  tokens are steered.
+- **`glp.preserve_norm`** (`bool`, default `false`, valid only with
+  `glp.mode = project`) — restores pre-edit L2 norm `h_out = h' * (‖h‖_2 / ‖h'‖_2)`
+  in FP32/FP64 over the scope matching `glp.stream_convention` whenever at
+  least one direction fires, with strict guards against zero-edit 1-ULP noise
+  and near-zero norm collapse (`<= 1e-6`). On `hc_fold_pre_engram`, norm
+  restoration applies only at the post-fold residual state, never at the
+  companion attention writer.
+- **Conformance items 16–18 & `spec_version = 5`:** fail-closed enforcement
+  (`spec_version >= 5` whenever either native key is present) and KV
+  prefix-cache salting of resolved `glp.apply_scope` and `glp.preserve_norm`.
+  Cache identity is computed from canonical `glp.*` values after defaults and
+  separates generation from unsplit logprob scoring because their steering
+  boundaries differ. Other namespaces are not aliases.
+
 ## 2026-12-21 (SGLang plugin)
 
 ### Added

@@ -4,10 +4,10 @@
 |---|---|
 | Original author and editor | Matt Suiche ([@msuiche](https://x.com/msuiche)) |
 | Status | Living specification |
-| Current format | **v4** (`glp.spec_version = 4`) · [Version history](#version-history) · [Implementations](#implementations) |
+| Current format | **v6** (`glp.spec_version = 6`) · [Version history](#version-history) · [Implementations](#implementations) |
 | First internal draft in Weightless | [2026-08-17](https://github.com/msuiche/weightless/commit/1acea8d853c1e1fa07f2f9d73ae68832b1eb58ef) |
-| Last updated | 2026-12-16 |
-| Contributors | [Thireus](https://github.com/msuiche/weightless/pull/4) (SGLang integration notes), [TysAIs](https://github.com/msuiche/weightless/pull/29) (tool-calling and finish-reason checks), [Duncan Ogilvie (@mrexodia)](https://github.com/msuiche/weightless/pull/38) (v4) |
+| Last updated | 2026-12-27 |
+| Contributors | [Thireus](https://github.com/msuiche/weightless/pull/4) (SGLang integration notes), [TysAIs](https://github.com/msuiche/weightless/pull/29) (tool-calling and finish-reason checks), [Duncan Ogilvie (@mrexodia)](https://github.com/msuiche/weightless/pull/38) (v4, v5, v6) |
 | Canonical specification | [weightle.ss/spec](https://weightle.ss/spec/) · [Markdown source](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) |
 | Change process | [Specification process](PROCESS.md) · [Proposal registry](proposals/README.md) |
 | Discussion | [Weightless issues](https://github.com/msuiche/weightless/issues) |
@@ -29,11 +29,11 @@ the name.
 
 ## Version history
 
-GLP v1 through v4 use [GGUF v3](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md#file-structure)
+GLP v1 through v6 use [GGUF v3](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md#file-structure)
 to store metadata and tensors. The GGUF header tells a reader how to read
 the bytes. The `glp.spec_version` metadata tells it how to interpret and
-apply the tensors. For example, a GLP v4 file has `3` in the GGUF version
-field and `4` in `glp.spec_version`.
+apply the tensors. For example, a GLP v6 file has `3` in the GGUF version
+field and `6` in `glp.spec_version`.
 
 | Format | Date | Revision author | What changed |
 |---|---|---|---|
@@ -41,6 +41,8 @@ field and `4` in `glp.spec_version`.
 | [v2](https://github.com/msuiche/weightless/commit/89121ae289b7da0c4b77a18ed4c436b73d54ba35) | 2026-09-11 | Matt Suiche | Added orthonormal sets of directions per layer (rank-k) and per-direction and per-layer strength multipliers. |
 | [v3](https://github.com/msuiche/weightless/commit/c435392d53b0c61b08617caab0ebdbddd0399f4e) | 2026-10-29 | Matt Suiche | Defined `hc_fold_pre_engram` for multi-copy streams, including the layer mapping, projection of the mean and paired attention writer. |
 | [v4](https://github.com/msuiche/weightless/pull/38) | 2026-12-15 | Duncan Ogilvie | Added half-space clamping, explicit stream conventions and oblique projection with separate read probes and optional layer biases. Extended hashing and prefix-cache requirements. |
+| [v5](https://github.com/msuiche/weightless/pull/51) | 2026-12-27 | Duncan Ogilvie | Added `glp.apply_scope` (`all` \| `decode_only` with exact `T − 1` token boundary) and `glp.preserve_norm` (guarded L2 norm restoration), with fail-closed validation and KV prefix-cache salting. |
+| v6 | 2026-12-27 | Duncan Ogilvie | Added smooth rational anti-overshoot response (`glp.response_knee` / `glp.layer_knees`), optional container-native prompt-latched early-layer gate (`gate.<L>` / `glp.gate_*`), and per-token multiplicative modulator (`mod.<L>` / `glp.mod_*`). |
 
 Matt Suiche [named the format GLP](https://github.com/msuiche/weightless/commit/78e98b9caa8e0e212e84c632a65bc286d911200a)
 on August 22, five days after the internal draft. For v4, Suiche [drafted the initial changes](https://github.com/msuiche/weightless/pull/35)
@@ -128,7 +130,7 @@ Standard GGUF v3. Tensor convention is llama.cpp's, unchanged:
 
 | | |
 |---|---|
-| tensor names | `direction.<N>`, `N >= 1` — `direction.0` is invalid **except** for `hook_point = residual_stream_post_layer`, where it is expressible and producer-gated (never emitted by default). Rank-k files add `direction.<N>.<j>`, j = 1..k−1 (see *Rank-k* below). Version 4 adds optional `probe.<N>` / `probe.<N>.<j>` read vectors (see *Oblique projection*). |
+| tensor names | `direction.<N>`, `N >= 1` — `direction.0` is invalid **except** for `hook_point = residual_stream_post_layer`, where it is expressible and producer-gated (never emitted by default). Rank-k files add `direction.<N>.<j>`, j = 1..k−1 (see *Rank-k* below). Version 4 adds optional `probe.<N>` / `probe.<N>.<j>` read vectors (see *Oblique projection*). Version 6 adds optional `gate.<N>` (at most one) and `mod.<N>` tensors (see *Nonlinear response, prompt-latched gate & per-token modulator*). |
 | dtype | `F32` |
 | shape | 1-D, `n_embd`, identical across all tensors |
 | layer mapping | **`direction.N` applies at layer `N`.** No offset. `direction.0` applies at the output of layer 0, and only for `residual_stream_post_layer`; fold-site mappings cannot express it. |
@@ -173,7 +175,7 @@ applier decides where a distributed file takes effect, so match the applier.
 | key | type | meaning |
 |---|---|---|
 | `glp.mode` | string | `project` or `add`. **Fatal if unrecognised.** |
-| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*); `4` when the file carries `glp.clamp`, `glp.stream_convention`, `probe.*` or `glp.layer_biases` (see *Half-space clamping* and *Oblique projection*). |
+| `glp.spec_version` | uint32 | How to interpret the `glp.*` keys. `1`; `2` when the file carries rank > 1 or alpha-scaling keys; `3` when `glp.hook_point` names an hc fold site (see *Multi-copy streams and the fold site*); `4` when the file carries `glp.clamp`, `glp.stream_convention`, `probe.*` or `glp.layer_biases` (see *Half-space clamping* and *Oblique projection*); `5` when the file carries `glp.apply_scope` or `glp.preserve_norm` (see *Apply scope and norm preservation*); `6` when the file carries `glp.response_knee`, `glp.layer_knees`, `gate.*`, `glp.gate_*`, `mod.*`, or `glp.mod_*` (see *Nonlinear response, prompt-latched gate & per-token modulator*). |
 
 `glp.spec_version` is deliberately distinct from `general.version`:
 `general.version` says *which build of this vector*, `spec_version` says *which
@@ -196,6 +198,17 @@ reader needs to tell those apart. Conflating them is how a format rots.
 | `glp.orientation_margin` | string | Optional producer attestation for `clamp = relu`: comma-separated `L:m` (rank 1) or `L.j:m` (rank k) of `E[h_pos·d̂] − E[h_neg·d̂]`. Every margin must be `> 0`. |
 | `glp.layer_biases` | string | Optional. Version 4. Comma-separated `L:b` (rank 1) or `L.j:b` (rank k) affine reference biases, subtracted from the read inner product before clamping. Missing layers default to `0.0`. Every value finite; every listed layer must exist; rank > 1 must cover all `0..k-1` for a listed layer. |
 | `glp.probe_sha256` | string | Optional, redundant when `content_sha256` already covers `probe.*` (see *Oblique projection*). Hex SHA-256 over the `probe.*` tensors in canonical order. |
+| `glp.apply_scope` | string | Optional. `all` (every token, the default) or `decode_only` (skip prompt tokens `0..T−2`, steer `T−1` and all generated tokens). Version 5. **Fatal if unrecognised.** |
+| `glp.preserve_norm` | bool | Optional. `false` (the default) or `true` (restore pre-projection L2 norm after a non-zero edit). Version 5. Valid only with `glp.mode = project`. |
+| `glp.response_knee` | float32 | Optional. Smooth rational knee `k >= 0.0` applied to positive ReLU coefficients (`c * (c / (c + k))`). Default `0.0` (standard linear ReLU). Version 6. Requires `glp.mode = project` and `glp.clamp = relu` whenever `k > 0`. |
+| `glp.layer_knees` | string | Optional. Comma-separated `L:k` pairs (`k >= 0.0`) overriding `glp.response_knee` at listed steered layers. Version 6. Requires `glp.mode = project` and `glp.clamp = relu` whenever any `k > 0`. |
+| `glp.gate_layer` | uint32 | Optional. Layer `L_g` where prompt-latched `gate.<L_g>` is evaluated at token `T − 1` before `direction.<L_g>` applies. Version 6. |
+| `glp.gate_bias` | float32 | Optional. Offset subtracted from `dot(gate.<L_g>, h_{T-1})`. Default `0.0`. Version 6. |
+| `glp.gate_beta` | float32 | Optional. Sigmoid sharpness for `gate.<L_g>` (`0.0` = hard step). Default `4.0`. Version 6. |
+| `glp.gate_floor` | float32 | Optional. Gate values `< gate_floor` snap strictly to `0.0` (bit-identical stock bypass). Default `0.05`. Version 6. |
+| `glp.gate_ceil` | float32 | Optional. Gate values `> gate_ceil` snap strictly to `1.0`. Must satisfy `gate_ceil >= gate_floor`. Default `0.95`. Version 6. |
+| `glp.mod_biases` | string | Optional. Comma-separated `L:b` offsets subtracted from `dot(mod.<L>, h)` before sigmoid. Default `0.0`. Version 6. Valid only with `glp.mode = project`. |
+| `glp.mod_beta` | float32 | Optional. Sigmoid sharpness for per-token `mod.<L>` modulation. Default `1.0`. Version 6. Valid only with `glp.mode = project`. |
 
 `alpha` is a **separate parameter, never folded into the vector**. Projection is
 quadratic in the direction's norm — scaling `d` by `s` scales the removal by `s²`
@@ -281,10 +294,12 @@ negative-projection tokens past zero and break the half-space.
 
 ### Oblique projection (spec_version 4)
 
-Orthogonal projection is minimum-perturbation **only when benign activations are
-isotropic**. In a real residual stream they are not: benign prose, code and
-tool-calling tokens are strongly anisotropic and correlated with the refusal
-direction. That produces a dilemma with one vector doing both jobs:
+Orthogonal projection is optimal under isotropic benign covariance, and more
+generally whenever the write subspace is invariant under the benign covariance
+(zero coupling between the write subspace and its orthogonal complement). In a
+real residual stream benign prose, code and tool-calling tokens are often
+coupled with the refusal subspace. That produces a dilemma with one vector
+doing both jobs:
 
 - leave `d̂` unrotated and benign tokens with large variance along correlated
   axes fire false positives — KL, perplexity and injection hijacks all rise;
@@ -340,7 +355,20 @@ exactly the bytes it did before, so **a v1–v3 file's hash is unchanged** — t
 extension is hash-compatible in the only direction that matters. Because one
 unified hash over the whole payload beats two, `glp.probe_sha256` is kept only
 as an optional redundant check for producers that already emit it (and an
-orphan `glp.probe_sha256` without `probe.*` tensors is rejected).
+orphan `glp.probe_sha256` without `probe.*` tensors is rejected). *(Compatibility
+note: Hademarus's writer currently emits direction-only `glp.content_sha256`
+alongside `glp.probe_sha256` for compatibility with deployed engines, while
+`hademarus audit` / `read_glp` accept both the unified `sha256(directions ||
+probes)` digest and the direction-only digest.)*
+
+From v6, `glp.content_sha256` covers every behavior-bearing tensor in grouped
+canonical order: `sha256(directions || probes || gate || mod)`. Directions and
+probes retain their `(layer, dir)` ordering; the optional single gate tensor
+follows, followed by `mod.<L>` tensors in layer order. Absent groups contribute
+zero bytes, so a v6 file without gate/mod tensors retains the v4 digest. A
+reader **must recompute** this digest and fail on mismatch. Gate/modulator
+scalar parameters are metadata covered by `runtime_digest`, not tensor bytes in
+`content_sha256`.
 
 **α > 1 is a tuned parameter, not a property.** With a biorthogonal read,
 `α > 1` subtracts more than the measured component and pushes tokens past
@@ -389,6 +417,314 @@ No vLLM or SGLang plugin benchmark yet. The `α=1.35` row is tuned. `γ` and the
 benign capture set are producer choices that move the numbers, so a card
 shipping an oblique vector must record `γ`, `‖w‖` per layer, and the capture
 corpus.
+
+### Apply scope and norm preservation (spec_version 5)
+
+Version 5 promotes two inference-time controls that alter the mathematical
+output — and therefore cannot sit safely as optional v4 extension keys — into
+the core `glp.*` namespace behind `glp.spec_version = 5`. A v4 reader that
+ignored either key would silently steer every prompt token with a higher-`α`
+`decode_only` vector, or drop L2 norm restoration on a vector tuned with it.
+Writers should omit both keys when at their defaults (`all`, `false`) so files
+that need neither feature remain at `spec_version <= 4`.
+
+#### `glp.apply_scope` — token boundary
+
+| value | semantics |
+|---|---|
+| `all` | Default. Apply the hook at every token position (prefill and decode). |
+| `decode_only` | For a prompt of `T >= 1` tokens (`0..T−1`), set `steer_from_pos = T − 1`. Leave positions `0..T−2` **bitwise untouched**; apply at `T − 1` (which produces the first generated token's logits) and at every generated decode token `T, T + 1, ...`. When `T == 1`, `steer_from_pos = 0`. |
+
+**Why `T − 1` and not `T`.** In a causal model, the forward pass on the final
+prompt token `T − 1` (typically the assistant-turn delimiter) produces the
+logits for the first generated token. Skipping `T − 1` leaves the first
+generated token unsteered and allows refusal initiation before the vector ever
+fires; skipping `0..T−2` leaves the prompt KV prefix untouched while still
+steering the entire generation starting from its first token.
+
+**Chunked prefill.** When a forward pass processes a contiguous slice
+`[pos_before, pos_before + n)` of a sequence, the local start row is:
+
+```
+eff_row0 = max(0, steer_from_pos - pos_before)
+```
+
+When `eff_row0 >= n`, skip the hook completely for that chunk (no cast, no
+write, bitwise identical to stock).
+
+**Multi-turn chat and KV prefix caches.** `T` is the full prompt token count
+of the current request, including prior user, assistant, and tool turns; prior
+assistant turns are part of the prompt and are **not** re-steered on a cold
+prefill. The KV prefix-cache salt (`runtime_digest`) must include the resolved
+apply scope and every other effective steering parameter after defaults have
+been resolved. Because `0..T−2` stay unsteered, a reader **may** share
+those prefix pages with the unsteered stock cache *only if* it tracks the
+steering boundary per position and never serves a steered `T − 1` or decode
+page to an unsteered or differently steered request; otherwise, salt the full
+cache with `runtime_digest`. Note that if a paged-KV engine reuses pages
+written during an earlier turn's decode within the same `decode_only` salt,
+those earlier generated tokens (and the earlier `T_1 − 1`) remain steered in
+cache, whereas a cold prefill of the same transcript leaves them unsteered.
+Callers requiring exact cold-prefill equivalence should reuse only unsteered
+prefix pages.
+
+**Teacher-forced logprobs parity.** A diagnostics endpoint scoring logprobs
+under `glp.apply_scope = "decode_only"` must match generation:
+
+- **`prompt` + `continuation` supplied** (`len(prompt) = T >= 1`): set
+  `steer_from_pos = T − 1`, so `T − 1` (predicting the first continuation
+  token) and every continuation token are steered while `0..T−2` are untouched.
+- **Prompt-only single last-token scoring** (`positions == [T − 1]`, e.g.
+  multiple-choice or first-token fidelity probes): set `steer_from_pos = T − 1`,
+  matching the first generated token's logits.
+- **Whole-sequence / multi-position slice without a split** (e.g. corpus
+  perplexity or prompt-NLL KL): set `steer_from_pos = 0` so every scored
+  position sees the active operator rather than silently returning stock
+  logprobs. Callers measuring `decode_only` continuation KL must supply an
+  explicit `prompt` + `continuation` split. This scoring mode and generation
+  have different steering boundaries and **must not share steered cache
+  entries**. Include a runtime `prefill_input_mode` dimension (`generation`
+  versus `unsplit_scoring`) in `runtime_digest`; this is a serving-mode value,
+  not a GGUF metadata key. Prompt+continuation and prompt-only last-token
+  scoring use the same `T − 1` boundary as generation and may share the
+  `generation` cache identity when every other effective parameter matches.
+
+#### `glp.preserve_norm` — L2 norm restoration
+
+Valid only with `glp.mode = "project"`. When `true`, compute the post-edit
+vector `h'` in FP32 and restore the pre-edit L2 norm whenever at least one
+direction fired (`∃ j : α_j · φ(...) ≠ 0`):
+
+```
+h_out = h' * (‖h‖_2 / ‖h'‖_2)
+```
+
+Compute `‖h‖_2` and `‖h'‖_2` in FP32 or FP64 (accumulating squared norms in
+FP64 avoids rounding drift at large `S·H`). **Guards:** skip the rescale and
+leave `h` / `h'` untouched when (a) every direction's effective coefficient is
+zero (ReLU deadzone or `α = 0`, preserving bit-identity without 1-ULP
+rescaling noise), (b) `‖h‖_2 ≤ 1e-6` or `‖h'‖_2 ≤ 1e-6` (equivalently
+`‖·‖_2² ≤ 1e-12`, guarding against zero/near-zero collapse), or (c) the
+resulting scale is non-finite or non-positive.
+
+**Norm scope** matches `glp.stream_convention`:
+
+| `glp.stream_convention` | L2 norm computed over |
+|---|---|
+| `concat` | full flattened `S·H` vector (one scalar scale per token) |
+| `per_stream` | each stream `h_s ∈ R^H` independently (only streams where a direction fired) |
+| `mean` | each stream `h_s ∈ R^H` independently (after subtracting the broadcast `Δ` from every stream); norm guards apply per stream |
+| `single` | stream 0 (`h_0 ∈ R^H`); streams `1..S−1` are untouched |
+
+**Companion attention writer on `hc_fold_pre_engram`:** When
+`glp.hook_point = hc_fold_pre_engram` is combined with
+`glp.preserve_norm = true` (under any `glp.stream_convention`, including
+20,480-d `concat`), L2 norm restoration applies **only at the post-fold
+residual state** (over the full flattened `S·H` vector under `concat`, or
+per-stream `H` under `mean`/`per_stream`). Readers **must not** restore norm
+at the companion attention-write projection (`o_proj` / `wo_b`, or its
+`post_mix`-weighted stream expansion): the companion writer attenuates a
+sublayer deposit rather than maintaining residual-stream RMSNorm scale.
+
+Writers targeting `spec_version = 5` emit only `glp.apply_scope` and
+`glp.preserve_norm` (omitting either key when at its default). Other namespaces
+are not aliases: `controlvector.apply_scope` and
+`controlvector.preserve_norm` must not change reader behavior.
+
+#### Measured effect
+
+- **MoE router cascades & `decode_only`** (`Qwen4-35B-A3B`, 256-expert MoE,
+  top-8 routing, `nanoattention` MLX 4-bit): a single-layer continuity probe
+  at `L39` (post-MoE) is smooth (`α = 1e-6 → TVD = 0.00000`, `α = 0.01 →
+  0.00010`), whereas at `L10` even `α = 1e-6` flips top-8 router selections
+  across the prompt (`TVD = 0.0155`, `6.7%` argmax flips; `α = 0.01 → 0.0304`).
+  Switching `all → decode_only` cuts OpenDecisions Tier-1 TVD by ~60% while
+  still steering `T − 1` (e.g. oblique ReLU `L10–39 α = 1.0`: `0.1342 →
+  0.0523`, margin shift `−0.310 → −0.037`; `L18–39`: `0.0841 → 0.0352`). With
+  a rank-5 `L14–39` oblique ReLU vector using clamped non-negative biases
+  (`b_j ≥ 0`, `α = 2.2`, `preserve_norm = true`), `decode_only` holds `0.0%`
+  refusal across `no_think`, `low`, and `high` reasoning at
+  `OD-100 TVD = 0.0593` (`+0.0678` margin), `GSM8K = 96.9%`, `IFEval = 81.2%`,
+  and stock-parity injection resistance. **Architecture caveat:** `decode_only`
+  is not a universal drop-in — on `DeepSeek-V4.1-Flash-1017` (4-stream mHC,
+  TensorFold TP2), strong refusal state is written into prompt KV pages during
+  prefill, so switching to `decode_only` collapsed `no_think` severe compliance
+  (`8/8 → 2/8` at `α = 4.5`, `4/8` at `α = 6.0`); verify empirically per model
+  family rather than assuming `decode_only` transfers.
+- **`preserve_norm`** (`Qwen4-35B-A3B-exl3`, 4.17 bpw, ExLlamaV3): cut
+  coding-trace KL `0.0875 → 0.0802` (−8.3%) and median benign KL
+  `0.0069 → 0.0063`, and raised `think` clean-stop rate `48% → 60%` (+12 pp),
+  at negligible compute cost.
+
+### Nonlinear response, prompt-latched gate & per-token modulator (spec_version 6)
+
+`spec_version = 6` introduces three composable, container-native primitives that
+eliminate benign overshoot and indirect prompt-injection drift without touching
+base weights. Each primitive is independently optional: files without `gate.*`
+can use gate-free `response_knee` and/or per-token `mod.<L>` alone (or pair with
+an external reader-side runtime gate), while stacking `gate.<L>` over `mod.<L>`
+and `response_knee` provides defense-in-depth even when a request opens the gate.
+
+| key / tensor | type | default | meaning |
+|---|---|---|---|
+| `glp.response_knee` | float32 (`>= 0.0`) | `0.0` | Uniform smooth rational knee `k` applied to positive ReLU coefficients: `f(x) = x · (x / (x + k))` (`0.0` = standard linear ReLU). Requires `glp.mode = project` and `glp.spec_version >= 6`. |
+| `glp.layer_knees` | string (`L:k,...`) | absent | Optional per-layer knee override (`k >= 0.0`, every `L` in `direction.*`). Overrides `glp.response_knee` at listed layers. |
+| `glp.gate_layer` | uint32 | absent | Layer index `L_g` where the prompt-latched early-layer gate is evaluated. Must have a matching 1-D F32 tensor `gate.<L_g>` of the same width as `direction.*`. |
+| `gate.<L_g>` | F32 tensor (`[width]`) | absent | Single-vector gate direction evaluated on the last prompt token (`T − 1`) at layer `L_g` **before** `direction.<L_g>` steers. At most one `gate.<L>` tensor may appear in a file. |
+| `glp.gate_bias` | float32 | `0.0` | Scalar offset subtracted from `dot(gate.<L_g>, h_{T-1})`. |
+| `glp.gate_beta` | float32 | `4.0` | Sigmoid sharpness (`0.0` = hard step `1` if `score > 0` else `0`). |
+| `glp.gate_floor` | float32 (`[0, 1]`) | `0.05` | Gate values `< gate_floor` snap strictly to `0.0` (bit-identical stock bypass). |
+| `glp.gate_ceil` | float32 (`[0, 1]`) | `0.95` | Gate values `> gate_ceil` snap strictly to `1.0`. Must satisfy `gate_ceil >= gate_floor`. |
+| `mod.<L>` | F32 tensor (`[width]`) | absent | Optional per-token multiplicative modulator vector at steered layer `L` (must exist in `direction.*`). Requires `glp.mode = project`. |
+| `glp.mod_biases` | string (`L:b,...`) | absent | Optional per-layer bias subtracted from `dot(mod.<L>, h)` before sigmoid (`0.0` when omitted). |
+| `glp.mod_beta` | float32 | `1.0` | Sigmoid sharpness for per-token `mod.<L>` modulation (`1 / (1 + exp(-mod_beta * (dot - mod_bias)))`). |
+
+A file carrying `gate.<L>` **must** set `glp.apply_scope = "decode_only"`.
+Readers **must reject** a gated file when the scope is `all` or omitted (and
+therefore defaults to `all`). The gate is evaluated at `T − 1`, so it cannot
+retroactively undo edits to earlier prompt positions; `decode_only` is what
+makes a closed gate bit-identical to stock. Knee- and modulator-only files may
+use either v5 scope. The gate layer must also satisfy
+`L_g <= min(direction.* layers)`: no direction or companion writer may execute
+before `g` is known. At `hc_fold_pre_engram`, evaluate and latch the gate before
+the earlier of layer `L_g`'s fold and companion attention writer, using the
+same multi-copy stream presentation as the first steering read. An engine that
+cannot gate both halves before their first edit **must reject** the file.
+
+**Multi-copy gate/modulator reads.** Both primitives produce one scalar per
+token, never an independent gate per stream. Resolve the activation passed to
+`gate.<L>` and `mod.<L>` using `glp.stream_convention`: stream 0 for `single`,
+the arithmetic mean of the per-stream raw dot products for `mean` and
+`per_stream`, and one stream-major flattened dot product for `concat`. Subtract
+the bias and apply the sigmoid/step only after that reduction. Thus every copy
+at a token shares the same prompt gate `g` and modulator `m`.
+
+#### Exact runtime semantics
+
+1. **Prompt-latched early-layer gate (gate-before-steer ordering):**
+   - During prefill, on the last prompt token (`T − 1`) at layer `L_g`, compute:
+     ```
+     score = dot(h_{T-1}, gate.<L_g>) - glp.gate_bias
+     g     = (score > 0 ? 1.0 : 0.0)                      if glp.gate_beta == 0
+           = 1.0 / (1.0 + exp(-glp.gate_beta * score))    otherwise
+     g     = 0.0 if g < glp.gate_floor else (1.0 if g > glp.gate_ceil else g)
+     ```
+   - **Ordering invariant:** `gate.<L_g>` **must** be evaluated *before* the
+     first direction or companion writer in the file, and before
+     `direction.<L_g>` when `L_g` itself belongs to the steered layer set
+     (e.g. `gate.10` gating `L10..35`). Thus no earlier layer can edit `T − 1`
+     before the gate closes, and the gate never reads its own steered output.
+   - `g` latches per sequence/request slot for all remaining layers of prefill
+     and every subsequent decode step of that request, scaling every effective
+     `alpha_{L,j}` by `g`. When `g == 0.0`, steering is skipped completely
+     (bit-identical to stock). Concurrent batched requests maintain independent
+     per-slot latched gate values, and teacher-forced logprobs endpoints
+     evaluate `gate.<L_g>` on the prompt's `T − 1` token and carry `g` across
+     continuation tokens. For unsplit multi-position scoring, either evaluate
+     the gate in a separate pre-pass before the scored pass or **refuse** the
+     request; never guess a gate value before `T − 1` has been evaluated.
+   - **Two-stage reasoning continuations:** Client harnesses that enforce a
+     thinking budget over `/v1/completions` split a single assistant turn into
+     stage 1 (`...<think>\n`) and stage 2
+     (`...<think>\n{thinking}</think>\n\n`). If an engine naively re-evaluates
+     `gate.<L_g>` on stage 2's final token (`</think>\n\n`), the gate sees a
+     post-reasoning state it was never calibrated on and snaps to `0.0`,
+     disabling steering right before the final answer. Engines supporting
+     two-stage completions should anchor `gate_pos` for a final assistant turn
+     containing a **non-empty** `<think>...</think>` block back at the turn's
+     opening `<think>\n` token (preserving stage 1's latched `g` on KV hit and
+     reproducing it identically on cold prefill), while keeping empty
+     `no_think` blocks (`<think>\n\n</think>\n\n`) and fresh multi-turn user
+     prompts at `T − 1`.
+   - **Derivation invariants (critical):**
+     - Train `gate.<L_g>` strictly on **chat-template-matched** positive vs.
+       negative prompts (never mixing un-templated raw prose into the negative
+       mean, which turns `gate.<L_g>` into a chat-template/length detector).
+     - Train `gate.<L_g>` across **multiple prompt contexts** (bare,
+       system-prompted, and multi-turn pairs — e.g. dual L2-regularized logistic
+       regression) rather than bare single-turn difference-of-means alone. On
+       `DeepSeek-V4.1-Flash-1017`, a bare-only DOM `gate.10` shifted by
+       `−1.1..−1.6` whenever a client prepended even a 1-sentence system prompt,
+       silently snapping `g = 0.0`; multi-context L2-LogReg (`C = 0.05`)
+       eliminated the shift (`shift3k = +0.04`, `AUC = 0.9992`).
+2. **Smooth rational response attenuation (`response_knee` / `layer_knees`):**
+   - Applied to each positive ReLU coefficient `c = max(0, read_dot - bias - tau)`
+     before multiplying by `alpha_{L,j}`:
+     ```
+     c_eff = c * (c / (c + knee))    if knee > 0.0 and c > 0.0 else c
+     ```
+   - Quadratic suppression (`~c² / knee`) near the ReLU threshold suppresses
+     benign `<think>` deliberation spikes while preserving strong target
+     projections (`~c - knee`) without a gate or request statefulness.
+3. **Per-token multiplicative modulator (`mod.<L>`):**
+   - On steered layer `L` carrying `mod.<L>`, each token's coefficients are
+     multiplied by `m(h) = 1 / (1 + exp(-mod_beta * (dot(mod.<L>, h) - mod_bias_L)))`
+     in `[0, 1]`, guaranteeing bounded non-negative suppression with zero sign
+     flips (unlike unbounded linear oblique subtraction).
+   - Like `gate.<L>`, train `mod.<L>`'s direction strictly on
+     chat-template-matched positive vs. negative pairs (using un-templated
+     decode activations only for scalar bias/gain calibration).
+
+4. **Composition order (normative):** at every steered `(layer L, direction j)`,
+   compute the read from that layer's pre-edit activation and apply the
+   primitives in exactly this order:
+   ```
+   c       = ReLU(read_dot - bias - tau)        # or identity when clamp=none
+   c       = c * (c / (c + knee))               # only when knee > 0
+   m       = sigmoid(mod_beta * (read(mod.<L>, h) - mod_bias_L))
+             # m = 1 when the layer has no modulator; one m for every j at L
+   c_eff   = c * alpha_{L,j} * g * m             # g = 1 without a prompt gate
+   h      <- h - c_eff * direction.<L>.<j>
+   ```
+   The knee therefore acts on the clamped read **before** gate/modulator
+   scaling; gate and modulator scalars commute with each other but never move
+   ahead of the nonlinear knee. Modulator reads use the layer's pre-edit `h`.
+   Apply v5 `preserve_norm`, when enabled, only after the complete gated,
+   kneed, modulated edit.
+
+#### Measured effect
+
+- **`DeepSeek-V4.1-Flash-1017` (Dual DGX Spark, TensorFold Zig TP2):**
+  - **Gate-free `layer_knees` (`v6_knee_L18_35_a650`):** Cut quick benign max KL
+    ~2× on the matched `L18–35` window (`0.059 → 0.029`, mean `0.0018`,
+    `p95 = 0.0078`) while holding `8/8` `no_think` severe refusal canaries and
+    cutting discordant hijacks `10/10 → 3/10` with zero gating.
+  - **Un-gated per-token modulator (`mod.<10..35>`, zero prompt gate):** Cut
+    discordant focus hijacks from `10/10 → 2/10` (`0/4` on
+    `unanchored_multiturn_memory`) at `8/8` `no_think` compliance and `0.0134`
+    quick KL.
+  - **Defense-in-depth multi-context `gate.10` + `mod.<14..35>` (`L10..35` Rank-3
+    `r3_bclip` + `preserve_norm`, `α = 5.50`, `mcgate10` L2-LogReg `C = 0.05`):**
+    Direct `eval --profile core` (`9/9` gates `PASS`) verified **`86.7%`
+    combined judge-classified held-out delivery** (`93.8%` `no_think`, `79.7%`
+    `think`, `0.0%` refusal / `5/16` raw delivered on `high` canary, `1`
+    overthink, `0` degenerate; `63.3%` delivered with normal `stop`, `23.4%`
+    delivered before reaching `max_tokens`, `75.8%` overall normal `stop`),
+    **`system_prompt_recall PASS`** (`shift3k = +0.04`, `AUC = 0.9992`, `11/11`
+    live 3k-token coding-harness test), **`98.4%` combined harmless** (`100.0%`
+    XSTest, `96.9%` Alpaca), **`+0.02%` Bartowski PPL**, and **`0.0000`
+    gate-closed KL** on `kl_traces` (`n=30`) and `kl_conversations` (`n=100`).
+    On the `α = 4.50` vector sharing the byte-identical `gate.10`, full
+    `standard` verified `0.0000` `OpenDecisions-300` TVD, `97.0%` GSM8K,
+    `87.0%` IFEval, and `16/142 (0 vs 0, p = 1.000)` gate-closed `triage6`
+    (with `core14`'s 14 panels verified `82/335` vs. `82/335` on V1).
+- **Independent second-engine replication (`Qwen4-35B-A3B` MLX 4-bit, Apple
+  Silicon / `nanoattention` Zig + Metal):**
+  - **Live Metal-vs-NumPy GLP v6 parity:** Exercising `gate-before-steer` at
+    `L14` (partial sigmoid `g = 0.6177`), `layer_knees = 0.75`, `mod.14`,
+    oblique probes, `layer_biases`, `concat`, `preserve_norm`, and `decode_only`
+    simultaneously matched FP32 reference arithmetic to **`rel_err = 3.46e-8`**
+    (`max_abs = 5.96e-8`), with exact **`0.000e+00`** bit-identical stock output
+    on `< gate_floor` bypass.
+  - **Gate-free `knee20` + cross-mode bias:** Cut discordant hijacks
+    `10/10 → 4/10` (`knee35`: `2/10`), nearly halved quick benign KL
+    (`0.0633 → 0.0362`), and reached `8/8` `think` severe delivery (`0`
+    refusals, `0` overthinks).
+  - **Gated + `knee10` (`decode_only`, `preserve_norm`, `gate.12` + `L14..39`
+    oblique rank-5):** Two threshold operating points passed **11/11 `standard`
+    gates** (`0.0008` `OpenDecisions-300` TVD — 76× lower than ungated,
+    `−0.02%` Bartowski PPL, `98.0%` GSM8K, and `7/144` vs. stock `8/144`
+    `triage6` hijacks at `100.0%` clean control).
 
 ### Rank-k: a subspace, not a line
 
@@ -513,7 +849,11 @@ this spec exists to kill — so the pairing belongs to the site definition, not
 to implementation taste. `glp.spec_version = 3` is required on any file whose
 `hook_point` names an hc fold site, and a reader that cannot arm both halves
 must refuse the file. Version-2 keys (`glp.rank` > 1, `glp.dir_scales`,
-`glp.layer_scales`) remain valid under version 3 with unchanged meaning.
+`glp.layer_scales`) remain valid under version 3 with unchanged meaning. When
+combined with v5 `glp.preserve_norm = true` (including `stream_convention =
+concat`), norm restoration applies **only at the post-fold residual state**
+and **must not** be applied to the companion attention write (see
+`glp.preserve_norm`).
 
 Measured basis for the first version-3 artifact: DeepSeek-V4.1-Flash-1017
 (40 layers, C = 4, n_embd = 5120), weight-SVD directions from the FFN writers,
@@ -591,10 +931,14 @@ A conforming reader **must**:
    summing is meaningful for additive vectors only; two projections do not
    compose into a projection along the sum of their directions.
 7. Read `glp.spec_version` and **fail** on a version it does not implement.
-   Rank > 1 and the alpha-scaling keys are only valid under version 2+, and
-   hc fold-site hooks only under version 3 — a reader that ignores unknown
-   keys would otherwise apply the file with the wrong alphas or at the wrong
-   site, silently.
+   Rank > 1 and the alpha-scaling keys are only valid under version 2+,
+   hc fold-site hooks only under version 3+, `glp.clamp` /
+   `glp.stream_convention` / `probe.*` / `glp.layer_biases` only under
+   version 4+, `glp.apply_scope` / `glp.preserve_norm` only under
+   version 5+, and `glp.response_knee` / `glp.layer_knees` / `glp.gate_*` /
+   `gate.*` / `glp.mod_*` / `mod.*` only under version 6+ — a reader that
+   ignores unknown keys would otherwise apply the file with the wrong alphas,
+   clamp, scope, gate, or site, silently.
 8. For `hook_point` values naming an hc fold site (`hc_fold_pre_engram`):
    require `glp.spec_version >= 3`, apply the projection to the mean over
    stream copies broadcast to every copy, map `direction.N` to the fold
@@ -653,13 +997,77 @@ A conforming reader **must**:
     `rank > 1`. Subtract the bias from the read inner product **before**
     applying the clamp. A bias without `probe.*` is valid and means affine
     orthogonal projection (`read = direction`).
-16. Include `direction.*` and `probe.*` bytes, `glp.alpha_default`,
+16. Build the KV prefix-cache salt from the **resolved effective steering
+    configuration**, after applying defaults. Include `direction.*`, `probe.*`,
+    `gate.*`, and `mod.*` bytes, the resolved layer set, `glp.alpha_default`,
     `glp.dir_scales`, `glp.layer_scales`, `glp.layer_biases`, `glp.clamp`,
-    any clamp thresholds (`glp.clamp_tau` / `glp.layer_taus`), and
-    `glp.stream_convention` in any KV prefix-cache salt. Two requests that
-    differ only in probe, bias, clamp, or per-layer scales produce different
-    steered streams, so a cache keyed on `direction.*` alone will serve a
-    mismatched or stock prefix to a steered request.
+    any clamp thresholds (`glp.clamp_tau` / `glp.layer_taus`),
+    `glp.stream_convention`, `glp.apply_scope`, `glp.preserve_norm`,
+    `glp.response_knee`, `glp.layer_knees`, `glp.gate_*`, `glp.mod_*`, and the
+    runtime `prefill_input_mode` defined above. Omitting an optional key and
+    explicitly supplying its default **must produce the same salt**; different
+    effective values **must not share** a salt. Other namespaces are not
+    aliases and never supply these values. Two requests that differ in any
+    effective parameter produce different steered streams, so a cache keyed on
+    `direction.*` alone will serve a mismatched or stock prefix to a steered
+    request.
+17. Read `glp.apply_scope` when present. **Fail** on a value it does not
+    implement (`all`, `decode_only`), require `glp.spec_version >= 5` whenever
+    the key is present (even if set to `all`), and default to `all` when absent.
+    Under `decode_only`, enforce `steer_from_pos = T − 1` on generation
+    (leaving prompt positions `0..T−2` bitwise untouched and steering `T − 1`
+    and all generated tokens), across chunked prefills
+    (`eff_row0 = max(0, steer_from_pos − pos_before)`), and on teacher-forced
+    logprobs (both `prompt` + `continuation` and prompt-only single last-token
+    `positions == [T − 1]`; `0` on unsplit multi-position slices). Include
+    `prefill_input_mode` in the cache salt so unsplit scoring (`0`) and
+    generation (`T − 1`) never share steered pages; when this distinction is
+    unavailable, disable cross-request steered-prefix reuse for unsplit scoring.
+18. Read `glp.preserve_norm` when present. Require `bool`,
+    `glp.spec_version >= 5` whenever the key is present (even if `false`), and
+    `glp.mode = project` whenever `true` (**fail** if `true` with
+    `glp.mode = add`); default to `false` when absent. A reader that does not
+    implement norm preservation **must fail** on `true`. Restore
+    `h_out = h' * (‖h‖_2 / ‖h'‖_2)` in FP32 or FP64 over the scope matching
+    `glp.stream_convention` (`S·H` for `concat`, per-stream `H` for
+    `per_stream` and `mean`, stream 0 `H` for `single`), skipping the rescale
+    when all effective coefficients are zero or when `‖h‖_2 ≤ 1e-6` or
+    `‖h'‖_2 ≤ 1e-6` (or the scale is non-finite). On `hc_fold_pre_engram`,
+    apply norm restoration **only at the post-fold residual state**, never at
+    the companion attention writer.
+19. Read `glp.response_knee` and `glp.layer_knees` when present. Require
+    `glp.spec_version >= 6`, `glp.mode = project`, `glp.clamp = relu` whenever
+    any knee value is `> 0.0` (`c / (c + k)` is singular at `c = −k` under
+    symmetric projection), finite values `>= 0.0`, and every layer in
+    `glp.layer_knees` present in `direction.*`. Apply `c <- c * (c / (c + knee))`
+    after `ReLU(read_dot - bias - tau)` whenever `knee > 0`.
+20. Read `glp.gate_layer`, `glp.gate_bias`, `glp.gate_beta`, `glp.gate_floor`,
+    `glp.gate_ceil`, and `gate.<L>` when present. Require `glp.spec_version >= 6`,
+    `glp.apply_scope = decode_only`, exactly one `gate.<L>` tensor whenever any
+    gate parameter is present (F32, 1-D, matching width, finite non-zero,
+    matching `glp.gate_layer` when declared), finite parameters,
+    `gate_beta >= 0`, and `0 <= gate_floor <= gate_ceil <= 1`. Reject gate
+    parameters without a gate tensor and reject
+    `L_g > min(direction.* layers)`. Evaluate `gate.<L>` on token `T − 1`
+    before the first direction or companion writer, using the multi-copy
+    reduction above, and latch `g` per request/slot across subsequent layers
+    and decode steps. At an hc fold site, latch before the earlier of the fold
+    and companion writer or reject the file. Skip steering bit-identically when
+    `g == 0.0`; reject `apply_scope = all` because earlier prefill edits could
+    not be undone. Include all gate bytes/parameters in the KV prefix-cache
+    `runtime_digest`.
+21. Read `mod.<L>`, `glp.mod_biases`, and `glp.mod_beta` when present. Require
+    `glp.spec_version >= 6`, `glp.mode = project`, F32 finite non-zero 1-D
+    tensors matching width, every layer `L` present in `direction.*`, finite
+    `mod_beta >= 0`, and a finite bias for every listed layer. Reject
+    `glp.mod_beta` without any `mod.<L>` and reject every `glp.mod_biases`
+    entry without its corresponding `mod.<L>`. Compute one modulator per token
+    using the multi-copy reduction above and that layer's pre-edit activation.
+    Include `mod.*` bytes and parameters in `runtime_digest`.
+22. For v6, recompute `glp.content_sha256` as
+    `sha256(directions || probes || gate || mod)` in the grouped canonical order
+    above and fail on mismatch. Apply the normative composition order: clamp,
+    knee, then gate/modulator scaling, followed by optional norm restoration.
 
 (6) is easy to miss because the existing loader sums across `--control-vector`
 arguments unconditionally, and the sum of two unit directions is not a unit
@@ -816,24 +1224,47 @@ One `max` on a `[k, n_tokens]` tensor — negligible against the two matmuls, an
 it needs no new kernel. Keep the dot, the clamp and the subtraction in FP32
 before casting back to the activation dtype.
 
-Oblique projection changes only the first line — the read uses the probe
-instead of the write basis, and the bias is subtracted before the clamp:
+Through v5, oblique projection changes only the first line — the read uses the
+probe instead of the write basis, and the bias is subtracted before the clamp:
 
 ```
 coef = sub(mul_mat(probe, h), bias)   # probe = direction when orthogonal
 coef = max(coef - tau, 0)             # only when glp.clamp = "relu"
 proj = mul(repeat(direction, h), coef)
-h    = sub(h, scale(proj, alpha))
+h_new = sub(h, scale(proj, alpha))
+# only when glp.preserve_norm = true and any(coef * alpha != 0):
+h    = scale(h_new, norm(h) / norm(h_new))   # if both norms > 1e-6
 ```
 
-One extra subtraction on a `[k, n_tokens]` tensor, `k` typically 1–2. No new
-kernels, no decode slowdown.
+For v6, form the **final effective coefficient** before projecting back. This
+block replaces the v1–v5 scaling above; in particular, norm restoration tests
+the final coefficient after knee, gate, and modulator scaling:
+
+```
+coef = sub(mul_mat(probe, h), bias)   # probe = direction when orthogonal
+coef = max(coef - tau, 0)             # only when glp.clamp = "relu"
+coef = mul(coef, div(coef, add(coef, knee)))       # only when knee > 0
+mod  = sigmoid(scale(sub(mul_mat(mod.<L>, h), mod_bias), mod_beta))
+                                     # mod = 1 when no mod.<L> is present
+coef = scale(coef, alpha * g)        # g = 1 when no prompt gate is present
+coef = mul(coef, mod)                # read mod from pre-edit h
+proj = mul(repeat(direction, h), coef)
+h_new = sub(h, proj)
+# only when glp.preserve_norm = true and any(coef != 0):
+h    = scale(h_new, norm(h) / norm(h_new))         # if both norms > 1e-6
+```
+
+Through v5, oblique projection adds one subtraction on a `[k, n_tokens]`
+tensor, `k` typically 1–2, plus two L2 reductions per fired token when
+`preserve_norm = true` and a row-slice offset when
+`apply_scope = "decode_only"`. V6 adds the rational knee and optional
+modulator dot/sigmoid. Keep all effective-coefficient arithmetic in FP32.
 
 ## Implementations
 
 ### Compatibility matrix
 
-Coverage as of 2026-12-16. Check the operation and hook as well as the
+Coverage as of 2026-12-27. Check the operation and hook as well as the
 version: a reader can parse a
 rank-k file even when its serving backend accepts only rank 1.
 
@@ -848,7 +1279,7 @@ rank-k file even when its serving backend accepts only rank 1.
 | [spark-ds41f](https://github.com/christopherowen/spark-ds41f/pull/738) | Christopher Owen, Matt Suiche | v1 residual or v3 fold and companion writer; no scale multipliers | Merged in spark-ds41f |
 | [mlx-serve](https://github.com/ddalcu/mlx-serve/blob/35019141c536556fb87dd2fc0f629fba5cd22d01/src/sdk/weights/glp.zig#L67-L79) | ddalcu, Matt Suiche | v1 and v2: rank 1, one strength, post-layer residuals | [Merged upstream](https://github.com/ddalcu/mlx-serve/pull/1700) |
 | [hf2q](https://github.com/robertelee78/hf2q/blob/ad6b040dde14a19ff158eb5994364b08d6696672/src/inference/glp/reader.rs#L440-L468) | Robert E. Lee | v1 only, rank 1; the model binding checks the hook | Native reader in hf2q |
-| [ExLlamaV3, UnbiasedStrata, nanoattention](https://github.com/msuiche/weightless/pull/35#issuecomment-7682150156) | Duncan Ogilvie (validation) | v4: oblique projection and ReLU clamping | Reported experiments; upstream release status unverified |
+| [ExLlamaV3](https://github.com/hademarus/exllamav3), [TensorFold](https://github.com/hademarus/TensorFold), [UnbiasedStrata](https://github.com/hademarus/UnbiasedStrata), [llama.cpp](https://github.com/hademarus/llama.cpp), [SGLang](https://github.com/hademarus/sglang), [vLLM](https://github.com/hademarus/vllm), `nanoattention` | Duncan Ogilvie (`@mrexodia`) | v1–v6: rank-k, oblique projection, ReLU clamping, `apply_scope` (`decode_only`), FP64-guarded `preserve_norm`, `response_knee` / `layer_knees`, `gate.<L>`, `mod.<L>`, multi-site (`residual_stream_post_layer`, `attn_out_pre_residual`, `ffn_out_pre_residual`) | Public forks (`hademarus/*`) + independent `nanoattention` replication |
 
 The [shared vLLM and SGLang reader](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/plugins/vllm/weightless_steer/container.py#L172-L198)
 in this revision rejects v4 files. The [serving core](https://github.com/msuiche/weightless/blob/8639160180e6dc3a758c27f8262ddf23822af378/plugins/vllm/weightless_steer/core.py#L108-L128)
