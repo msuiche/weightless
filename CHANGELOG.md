@@ -17,7 +17,9 @@ live in `BENCHMARK.md`; this file tracks what shipped.
   `glp.mode = project`) — restores pre-edit L2 norm `h_out = h' * (‖h‖_2 / ‖h'‖_2)`
   in FP32/FP64 over the scope matching `glp.stream_convention` whenever at
   least one direction fires, with strict guards against zero-edit 1-ULP noise
-  and near-zero norm collapse (`<= 1e-6`).
+  and near-zero norm collapse (`<= 1e-6`). On `hc_fold_pre_engram`, norm
+  restoration applies only at the post-fold residual state, never at the
+  companion attention writer.
 - **Conformance items 16–18 & `spec_version = 5`:** fail-closed enforcement
   (`spec_version >= 5` whenever either native key is present) and KV
   prefix-cache salting of resolved `glp.apply_scope` and `glp.preserve_norm`.

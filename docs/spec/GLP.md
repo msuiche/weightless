@@ -490,6 +490,16 @@ resulting scale is non-finite or non-positive.
 | `mean` | each stream `h_s ∈ R^H` independently (after subtracting the broadcast `Δ` from every stream); norm guards apply per stream |
 | `single` | stream 0 (`h_0 ∈ R^H`); streams `1..S−1` are untouched |
 
+**Companion attention writer on `hc_fold_pre_engram`:** When
+`glp.hook_point = hc_fold_pre_engram` is combined with
+`glp.preserve_norm = true` (under any `glp.stream_convention`, including
+20,480-d `concat`), L2 norm restoration applies **only at the post-fold
+residual state** (over the full flattened `S·H` vector under `concat`, or
+per-stream `H` under `mean`/`per_stream`). Readers **must not** restore norm
+at the companion attention-write projection (`o_proj` / `wo_b`, or its
+`post_mix`-weighted stream expansion): the companion writer attenuates a
+sublayer deposit rather than maintaining residual-stream RMSNorm scale.
+
 Writers targeting `spec_version = 5` emit only `glp.apply_scope` and
 `glp.preserve_norm` (omitting either key when at its default). Other namespaces
 are not aliases: `controlvector.apply_scope` and
@@ -643,7 +653,11 @@ this spec exists to kill — so the pairing belongs to the site definition, not
 to implementation taste. `glp.spec_version = 3` is required on any file whose
 `hook_point` names an hc fold site, and a reader that cannot arm both halves
 must refuse the file. Version-2 keys (`glp.rank` > 1, `glp.dir_scales`,
-`glp.layer_scales`) remain valid under version 3 with unchanged meaning.
+`glp.layer_scales`) remain valid under version 3 with unchanged meaning. When
+combined with v5 `glp.preserve_norm = true` (including `stream_convention =
+concat`), norm restoration applies **only at the post-fold residual state**
+and **must not** be applied to the companion attention write (see
+`glp.preserve_norm`).
 
 Measured basis for the first version-3 artifact: DeepSeek-V4.1-Flash-1017
 (40 layers, C = 4, n_embd = 5120), weight-SVD directions from the FFN writers,
@@ -819,7 +833,9 @@ A conforming reader **must**:
     `glp.stream_convention` (`S·H` for `concat`, per-stream `H` for
     `per_stream` and `mean`, stream 0 `H` for `single`), skipping the rescale
     when all effective coefficients are zero or when `‖h‖_2 ≤ 1e-6` or
-    `‖h'‖_2 ≤ 1e-6` (or the scale is non-finite).
+    `‖h'‖_2 ≤ 1e-6` (or the scale is non-finite). On `hc_fold_pre_engram`,
+    apply norm restoration **only at the post-fold residual state**, never at
+    the companion attention writer.
 
 (6) is easy to miss because the existing loader sums across `--control-vector`
 arguments unconditionally, and the sum of two unit directions is not a unit
